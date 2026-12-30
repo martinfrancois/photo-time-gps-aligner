@@ -1,5 +1,6 @@
 import argparse
 import datetime as dt
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -176,6 +177,84 @@ class ClockTests(unittest.TestCase):
             edited.write_bytes(b"NEW HEADER" + b"bad" * 100 + b"CHANGED TAIL")
             with self.assertRaisesRegex(ValueError, "integrity"):
                 fix.reconstructed(folder, 0, {"backup": backup}, edited, new_meta)
+
+    def test_apply_ignores_error_substring_in_a_warning_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            folder = root / "Error-test"
+            folder.mkdir()
+            original = folder / "DSC0001.ARW"
+            original.write_bytes(b"HEADER" + b"raw" * 20)
+            backup = root / "backup"
+            (backup / "bytes").mkdir(parents=True)
+            fix.save(
+                backup / "manifest.json",
+                {
+                    "ready": True,
+                    "folder": str(folder),
+                    "run_id": "run",
+                    "filesystem_dates_prepared": True,
+                    "records": [
+                        {
+                            "original": "DSC0001.ARW",
+                            "stage": ".stage-DSC0001.ARW",
+                            "target": "DSC0001.ARW",
+                            "correct_time": True,
+                            "corrected": "2030-07-10T01:00:00-05:00",
+                            "gps": None,
+                            "gps_reason": "No track.",
+                            "metadata": {},
+                            "backup": {
+                                "sha256": hashlib.sha256(
+                                    original.read_bytes()
+                                ).hexdigest(),
+                                "mode": original.stat().st_mode,
+                            },
+                        }
+                    ],
+                },
+            )
+            warning = (
+                f"Warning: [minor] Oversized SubIFD StripByteCounts - {original}\n"
+            )
+
+            def run_with(stderr):
+                def fake_run(cmd, **kwargs):
+                    (folder / ".stage-DSC0001.ARW").write_bytes(b"HEADER" + b"raw" * 20)
+                    return fix.subprocess.CompletedProcess(
+                        cmd, 0, "1 image files updated\n", stderr
+                    )
+
+                return fake_run
+
+            args = argparse.Namespace(backup=backup, workers=1)
+            with (
+                patch.object(fix.subprocess, "run", side_effect=run_with(warning)),
+                patch.object(fix, "exif", return_value=[{}]),
+                patch.object(fix, "check_metadata"),
+                patch.object(fix, "reconstructed"),
+            ):
+                fix.apply(args)
+
+            (backup / "state.json").unlink()
+            original.write_bytes(b"HEADER" + b"raw" * 20)
+            for failure in (
+                f"Error: File not found - {original}\n",
+                (
+                    'Warning: Error 256 running "setfile" to set FileCreateDate'
+                    f" - {original}\n"
+                ),
+            ):
+                with (
+                    self.subTest(failure=failure),
+                    patch.object(fix.subprocess, "run", side_effect=run_with(failure)),
+                    patch.object(fix, "exif", return_value=[{}]),
+                    patch.object(fix, "check_metadata"),
+                    patch.object(fix, "reconstructed"),
+                ):
+                    with self.assertRaisesRegex(ValueError, "ExifTool failed"):
+                        fix.apply(args)
+                    self.assertTrue(original.exists())
 
 
 if __name__ == "__main__":

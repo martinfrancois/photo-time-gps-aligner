@@ -1040,7 +1040,11 @@ def apply(args):
                     log.write(
                         f"{dt.datetime.now(UTC).isoformat()} file={r['original']} returncode={result.returncode}\n{result.stdout}{result.stderr}\n"
                     )
-                if result.returncode or "Error" in result.stderr:
+                # ExifTool reports a failed macOS creation date as "Warning: Error 256
+                # running ..." and still exits with 0.
+                if result.returncode or re.search(
+                    r"^(?:Error\s*:|Warning:\s+Error\b)", result.stderr, re.MULTILINE
+                ):
                     raise ValueError(f"ExifTool failed for {original}: {result.stderr}")
             elif not stage.exists():
                 raise ValueError(f"Both original and staged photo missing: {original}")
