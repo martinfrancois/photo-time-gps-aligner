@@ -6,7 +6,7 @@ The tool creates a compact recovery backup before editing anything. It verifies 
 
 ## Requirements
 
-- macOS or Linux, with Python 3.10 or later and the IANA timezone database. CI tests Python 3.10 and 3.12 on Ubuntu 24.04; macOS creation-time handling is not covered by CI.
+- macOS or Linux, with Python 3.10 or later and the IANA timezone database. CI tests Python 3.10 and 3.12 on Ubuntu 26.04; macOS creation-time handling is not covered by CI.
 - [ExifTool](https://exiftool.org/). On macOS, install it with `brew install exiftool`.
 - RAW files with one contiguous `SubIFD` image strip. Tested with Sony ARW. Unsupported layouts stop during planning, before edits.
 - Free disk space for compressed metadata backups and one temporary RAW file per worker.
@@ -199,7 +199,7 @@ Planning reports a -90 second clock correction and two GPS matches among three p
 
 ```sh
 python3 -m unittest -v
-python3 -m compileall -q photo_time_gps.py
+python3 -m compileall -q ./*.py examples
 # Optional style checks in a development virtual environment:
 python3 -m pip install -r requirements-dev.txt
 ruff check .

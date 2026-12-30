@@ -94,7 +94,7 @@ def captured(meta):
 
 def strip(meta, size):
     # Compact, byte-exact backup for TIFF RAWs with one contiguous raw strip.
-    # Other layouts are backed up in full rather than guessed.
+    # Other layouts return (0, 0) so plan() rejects them before any edit.
     offset = meta.get("SubIFD:StripOffsets")
     length = meta.get("SubIFD:StripByteCounts")
     if (
