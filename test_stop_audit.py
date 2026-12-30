@@ -8,6 +8,27 @@ from audit_stops import audit
 
 
 class StopAuditTests(unittest.TestCase):
+    def test_stop_audit_fractional_seconds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "track.gpx"
+            path.write_text(
+                "<gpx><trk><trkseg>"
+                '<trkpt lat="0" lon="0"><time>2030-01-01T00:00:00Z</time></trkpt>'
+                '<trkpt lat="0" lon="0"><time>2030-01-01T00:05:00Z</time></trkpt>'
+                "</trkseg></trk>"
+                '<wpt lat="0" lon="0"><time>2030-01-01T00:02:00.5Z</time><name>Stop for ~2 min</name></wpt>'
+                '<wpt lat="0" lon="0"><time>2030-01-01T00:02:00.27-05:00</time><name>Stop for ~2 min</name></wpt>'
+                "</gpx>"
+            )
+            report = audit(path)
+            self.assertEqual(
+                [stop["marker_time"] for stop in report["stops"]],
+                [
+                    "2030-01-01T00:02:00.500000+00:00",
+                    "2030-01-01T00:02:00.270000-05:00",
+                ],
+            )
+
     def test_marker_at_end_and_inside_consecutive_gaps(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "synthetic.gpx"

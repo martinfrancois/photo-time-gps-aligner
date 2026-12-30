@@ -12,6 +12,7 @@ from pathlib import Path
 
 from matching import distance, match
 from photo_time_gps import load_track, position, unmatched_reason
+from timestamps import parse_iso_datetime
 
 
 def audit(path, max_gap=60):
@@ -46,7 +47,7 @@ def audit(path, max_gap=60):
         value = waypoint.findtext("{*}time")
         if not value:
             raise ValueError(f"Stop waypoint has no timestamp: {label}")
-        instant = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        instant = parse_iso_datetime(value)
         if instant.utcoffset() is None:
             raise ValueError("Stop waypoint timestamps require a UTC offset")
         t = instant.timestamp()
