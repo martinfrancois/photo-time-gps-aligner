@@ -1237,7 +1237,11 @@ def main():
         "plan",
         help="Calculate changes and create a byte-exact recovery backup; photos stay untouched",
     )
-    p.add_argument("folder", type=Path)
+    p.add_argument(
+        "folder",
+        type=Path,
+        help="Folder of RAW photos; only matching files directly in the folder are selected",
+    )
     p.add_argument(
         "--reference", type=Path, help="Clock reference photo; requires --actual"
     )
@@ -1313,23 +1317,54 @@ def main():
         action="store_true",
         help="Only process photos without coordinates, preserving already tagged files",
     )
-    p.add_argument("--extensions", default="ARW")
-    p.add_argument("--prefix", default="DSC")
-    p.add_argument("--digits", type=int, default=4)
-    p.add_argument("--backup", type=Path, required=True)
+    p.add_argument(
+        "--extensions",
+        default="ARW",
+        help="Comma-separated RAW extensions to select (default ARW)",
+    )
+    p.add_argument(
+        "--prefix",
+        default="DSC",
+        help="Filename prefix used with --rename (default DSC)",
+    )
+    p.add_argument(
+        "--digits",
+        type=int,
+        default=4,
+        help="Minimum digits in renamed filenames (default 4); width expands if needed",
+    )
+    p.add_argument(
+        "--backup",
+        type=Path,
+        required=True,
+        help="Recovery directory for the saved plan, backups, and reports",
+    )
     p.add_argument(
         "--resume",
         action="store_true",
         help="Resume an interrupted plan using its saved metadata and completed backups",
     )
     p.set_defaults(func=plan)
-    for command, function in [
-        ("apply", apply),
-        ("verify", verify),
-        ("restore", restore),
+    for command, function, description in [
+        ("apply", apply, "Apply the saved plan to the photos"),
+        (
+            "verify",
+            verify,
+            "Read the processed photos again and check the saved plan",
+        ),
+        (
+            "restore",
+            restore,
+            "Restore original names, file bytes, and modification times to a separate directory",
+        ),
     ]:
-        p = sub.add_parser(command)
-        p.add_argument("--backup", type=Path, required=True)
+        p = sub.add_parser(command, help=description)
+        p.add_argument(
+            "--backup",
+            type=Path,
+            required=True,
+            help="Recovery directory created by plan",
+        )
         if command == "apply":
             p.add_argument(
                 "--workers",
@@ -1339,7 +1374,12 @@ def main():
                 help="Concurrent photo writers, default 2",
             )
         if command == "restore":
-            p.add_argument("--output", type=Path, required=True)
+            p.add_argument(
+                "--output",
+                type=Path,
+                required=True,
+                help="Directory that receives the restored original photos",
+            )
         p.set_defaults(func=function)
     args = parser.parse_args()
     if (

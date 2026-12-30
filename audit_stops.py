@@ -111,8 +111,17 @@ def audit(path, max_gap=60):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("gpx", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "gpx",
+        type=Path,
+        help="GPX recording with waypoints named Stop for ~N min",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="JSON report path",
+    )
     args = parser.parse_args()
     result = audit(args.gpx)
     args.output.write_text(json.dumps(result, indent=2) + "\n")
