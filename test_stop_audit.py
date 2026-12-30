@@ -52,3 +52,38 @@ class StopAuditTests(unittest.TestCase):
                 )
             )
             self.assertEqual(len(report["long_gaps_without_stop_marker"]), 1)
+
+    def write_gpx(self, directory, waypoints=""):
+        path = Path(directory) / "synthetic.gpx"
+        path.write_text(
+            "<gpx>"
+            f"{waypoints}"
+            '<trk><trkseg><trkpt lat="0" lon="0"><time>2030-01-01T00:00:00Z</time></trkpt>'
+            '<trkpt lat="0" lon="0"><time>2030-01-01T00:02:00Z</time></trkpt></trkseg></trk>'
+            "</gpx>"
+        )
+        return path
+
+    def test_stop_waypoint_without_time_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_gpx(
+                directory,
+                '<wpt lat="0" lon="0"><name>Stop for ~2 min</name></wpt>',
+            )
+            with self.assertRaisesRegex(ValueError, "Stop waypoint has no timestamp"):
+                audit(path)
+
+    def test_stop_waypoint_without_utc_offset_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_gpx(
+                directory,
+                '<wpt lat="0" lon="0"><time>2030-01-01T00:01:00</time><name>Stop for ~2 min</name></wpt>',
+            )
+            with self.assertRaisesRegex(ValueError, "UTC offset"):
+                audit(path)
+
+    def test_gpx_without_stop_markers_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_gpx(directory)
+            with self.assertRaisesRegex(ValueError, "Stop for ~N min"):
+                audit(path)

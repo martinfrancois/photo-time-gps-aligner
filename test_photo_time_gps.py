@@ -1,12 +1,17 @@
 import argparse
 import datetime as dt
 import hashlib
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import photo_time_gps as fix
+
+ROOT = Path(__file__).resolve().parent
 
 
 class ClockTests(unittest.TestCase):
@@ -255,6 +260,84 @@ class ClockTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "ExifTool failed"):
                         fix.apply(args)
                     self.assertTrue(original.exists())
+
+
+class TrackLoadTests(unittest.TestCase):
+    def write_track(self, directory, body):
+        path = Path(directory) / "track.gpx"
+        path.write_text(f"<gpx><trk><trkseg>{body}</trkseg></trk></gpx>")
+        return path
+
+    def test_out_of_range_coordinates_are_rejected(self):
+        points = [
+            ('lat="91" lon="0"', "Invalid GPX coordinates"),
+            ('lat="-90.1" lon="0"', "Invalid GPX coordinates"),
+            ('lat="0" lon="181"', "Invalid GPX coordinates"),
+            ('lat="0" lon="-180.1"', "Invalid GPX coordinates"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            for attributes, message in points:
+                with self.subTest(attributes=attributes):
+                    path = self.write_track(
+                        directory,
+                        f"<trkpt {attributes}><time>2030-01-01T00:00:00Z</time></trkpt>",
+                    )
+                    with self.assertRaisesRegex(ValueError, message):
+                        fix.load_track(path)
+
+    def test_conflicting_points_at_the_same_time_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_track(
+                directory,
+                '<trkpt lat="0" lon="0"><time>2030-01-01T00:00:00Z</time></trkpt>'
+                '<trkpt lat="1" lon="0"><time>2030-01-01T00:00:00Z</time></trkpt>',
+            )
+            with self.assertRaisesRegex(
+                ValueError, "Conflicting GPX points at the same time"
+            ):
+                fix.load_track(path)
+
+    def test_empty_gpx_track_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "empty.gpx"
+            path.write_text("<gpx></gpx>")
+            with self.assertRaisesRegex(
+                ValueError, "GPX contains no timestamped track points"
+            ):
+                fix.load_track(path)
+            path.write_text("<gpx><trk><trkseg></trkseg></trk></gpx>")
+            with self.assertRaisesRegex(
+                ValueError, "GPX contains no timestamped track points"
+            ):
+                fix.load_track(path)
+
+
+class CompatibilityEntryPointTests(unittest.TestCase):
+    def test_photo_clock_fix_help_delegates_to_photo_time_gps(self):
+        # A fixed width keeps argparse from wrapping the two usage lines differently.
+        env = {**os.environ, "COLUMNS": "80"}
+        compatibility = subprocess.run(
+            [sys.executable, str(ROOT / "photo_clock_fix.py"), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        current = subprocess.run(
+            [sys.executable, str(ROOT / "photo_time_gps.py"), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(compatibility.returncode, 0)
+        self.assertEqual(current.returncode, 0)
+        self.assertTrue(compatibility.stdout.startswith("usage: photo_clock_fix.py "))
+        self.assertEqual(
+            compatibility.stdout.splitlines()[1:],
+            current.stdout.splitlines()[1:],
+        )
+        self.assertIn("{plan,apply,verify,restore}", compatibility.stdout)
 
 
 if __name__ == "__main__":
