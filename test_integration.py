@@ -148,6 +148,12 @@ class IntegrationTests(unittest.TestCase):
             )
 
     def test_gps_match_with_altitude_clears_stale_accuracy_in_exif_and_xmp(self):
+        self._gps_match_with_altitude_and_xmp("Other synthetic toolkit 1.0")
+
+    def test_gps_match_preserves_absent_toolkit_with_other_xmp(self):
+        self._gps_match_with_altitude_and_xmp("")
+
+    def _gps_match_with_altitude_and_xmp(self, toolkit):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             photos = root / "photos"
@@ -160,14 +166,26 @@ class IntegrationTests(unittest.TestCase):
                     "-overwrite_original",
                     "-GPS:GPSHPositioningError=50",
                     "-XMP-exif:GPSHPositioningError=50",
-                    "-XMP-exif:GPSLatitude=10",
-                    "-XMP-exif:GPSLongitude=20",
+                    "-XMP-exif:GPSLatitude=-1.5",
+                    "-XMP-exif:GPSLongitude=-2.5",
+                    "-XMP-exif:GPSAltitude=50",
+                    "-XMP-exif:GPSAltitudeRef#=1",
+                    "-XMP-exif:GPSDateTime=2029:01:01 12:00:00Z",
+                    "-XMP-exif:GPSMapDatum=Old",
+                    "-XMP-exif:GPSProcessingMethod=MANUAL",
+                    "-XMP-dc:Description=keep this synthetic description",
+                    f"-XMP-x:XMPToolkit={toolkit}",
+                    "-XMP-exif:GPSDestLatitude=12.5",
+                    "-XMP-exif:GPSDestLongitude=22.5",
                     str(photo),
                 ],
                 capture_output=True,
                 check=True,
             )
             original = photo.read_bytes()
+            orig_tags = app.exif([photo], all_tags=True)[0]
+            self.assertTrue(app.XMP_CAPTURE_FIX_KEYS <= orig_tags.keys())
+            self.assertEqual(orig_tags.get("XMP-x:XMPToolkit"), toolkit or None)
             gpx = root / "track.gpx"
             gpx.write_text(
                 '<gpx><trk><trkseg><trkpt lat="10" lon="20"><ele>424</ele><time>2030-07-10T00:59:59Z</time></trkpt><trkpt lat="10" lon="20"><ele>424</ele><time>2030-07-10T01:00:01Z</time></trkpt></trkseg></trk></gpx>'
@@ -188,7 +206,82 @@ class IntegrationTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             tags = app.exif([photo], all_tags=True)[0]
             self.assertEqual(tags["GPS:GPSAltitude"], 424)
+            self.assertEqual(tags["GPS:GPSMapDatum"], "WGS-84")
+            self.assertEqual(tags.get("XMP-x:XMPToolkit"), toolkit or None)
             self.assertEqual([k for k in tags if "GPSHPositioningError" in k], [])
+            for tag in (
+                "GPSLatitude",
+                "GPSLongitude",
+                "GPSAltitude",
+                "GPSAltitudeRef",
+                "GPSDateTime",
+                "GPSMapDatum",
+                "GPSProcessingMethod",
+            ):
+                self.assertNotIn("XMP-exif:" + tag, tags)
+            self.assertEqual(
+                tags["XMP-dc:Description"], "keep this synthetic description"
+            )
+            self.assertEqual(tags["XMP-exif:GPSDestLatitude"], 12.5)
+            self.assertEqual(tags["XMP-exif:GPSDestLongitude"], 22.5)
+            self.assertEqual((root / "restored" / photo.name).read_bytes(), original)
+
+    def test_gps_match_without_altitude_clears_last_xmp_fix_and_restores(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            photos = root / "photos"
+            photos.mkdir()
+            photo = photos / "photo.ARW"
+            synthetic_raw(photo, "2030:07:09 20:00:00")
+            subprocess.run(
+                [
+                    "exiftool",
+                    "-overwrite_original",
+                    "-XMP-exif:GPSLatitude=1.5",
+                    "-XMP-exif:GPSLongitude=2.5",
+                    "-XMP-exif:GPSAltitude=50",
+                    "-XMP-exif:GPSAltitudeRef#=1",
+                    "-XMP-exif:GPSHPositioningError=5",
+                    str(photo),
+                ],
+                capture_output=True,
+                check=True,
+            )
+            original = photo.read_bytes()
+            prior_tags = app.exif([photo], all_tags=True)[0]
+            self.assertIn("XMP-x:XMPToolkit", prior_tags)
+            raw_offset, raw_length = app.strip(prior_tags, len(original))
+            original_pixels = original[raw_offset : raw_offset + raw_length]
+            gpx = root / "track.gpx"
+            gpx.write_text(
+                '<gpx><trk><trkseg><trkpt lat="-10" lon="-20"><time>2030-07-10T00:59:59Z</time></trkpt><trkpt lat="-10" lon="-20"><time>2030-07-10T01:00:01Z</time></trkpt></trkseg></trk></gpx>'
+            )
+            backup = root / "recovery"
+            for args in [
+                ("plan", photos, "--gps-only", "--gpx", gpx, "--backup", backup),
+                ("apply", "--backup", backup),
+                ("verify", "--backup", backup),
+                ("restore", "--backup", backup, "--output", root / "restored"),
+            ]:
+                result = subprocess.run(
+                    [sys.executable, app.__file__, *map(str, args)],
+                    capture_output=True,
+                    check=False,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            tags = app.exif([photo], all_tags=True)[0]
+            self.assertEqual(tags["GPS:GPSLatitude"], 10)
+            self.assertEqual(tags["GPS:GPSLatitudeRef"], "S")
+            self.assertEqual(tags["GPS:GPSLongitude"], 20)
+            self.assertEqual(tags["GPS:GPSLongitudeRef"], "W")
+            self.assertEqual(tags["GPS:GPSMapDatum"], "WGS-84")
+            self.assertFalse(app.XMP_CAPTURE_FIX_KEYS & tags.keys())
+            self.assertNotIn("GPS:GPSAltitude", tags)
+            self.assertNotIn("GPS:GPSAltitudeRef", tags)
+            current = photo.read_bytes()
+            offset, length = app.strip(tags, len(current))
+            self.assertEqual(current[offset : offset + length], original_pixels)
             self.assertEqual((root / "restored" / photo.name).read_bytes(), original)
 
     def test_gps_only_preserves_dates_names_and_unmatched_bytes_and_can_repeat(self):

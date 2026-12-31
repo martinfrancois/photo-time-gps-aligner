@@ -27,7 +27,7 @@ python3 photo_time_gps.py plan /path/to/photos \
   --backup /path/to/photo-recovery
 ```
 
-This preserves filenames and existing EXIF and Sony date/time tags, including their original precision. It preserves filesystem modification time and restores creation time on macOS when `SetFile` is available, within that tool's precision. Filesystem access and change times may reflect file processing. Unmatched photos retain their original file bytes.
+This preserves filenames and existing EXIF and Sony date/time tags, including their original precision. It preserves filesystem modification time and restores creation time on macOS when `SetFile` is available, within that tool's precision. Filesystem access and change times may reflect file processing. Unmatched photos retain their original file bytes. When a GPS match is written, stale XMP copies of the capture position, altitude, GPS time, datum, processing method and horizontal positioning accuracy are removed, so the verified EXIF GPS fix is authoritative. Unrelated XMP metadata, including destination coordinates, is preserved. Verification now rejects remaining XMP copies of the capture fix; older outputs containing them may need a fresh plan before applying the updated behavior.
 
 Existing `OffsetTimeOriginal` values determine the UTC capture instant. `--timezone` is a fallback for photos without an EXIF UTC offset and does not rewrite any date tags. It may be omitted when every photo already has an offset. Missing offsets without a fallback, ambiguous daylight-saving times and nonexistent local times cause planning to stop.
 

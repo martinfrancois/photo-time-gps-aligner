@@ -86,18 +86,81 @@ class GPSOnlyTests(unittest.TestCase):
                     "gps": {"lat": 10.0, "lon": 20.0, "altitude": altitude},
                 }
                 edits = app.write_args(record)
-                self.assertIn("-GPSHPositioningError=", edits)
+                self.assertIn("-GPS:GPSHPositioningError=", edits)
                 self.assertTrue(all(arg.startswith("-GPS") for arg in edits))
                 if altitude is None:
-                    self.assertIn("-GPSAltitude=", edits)
-                    self.assertIn("-GPSAltitudeRef=", edits)
+                    self.assertIn("-GPS:GPSAltitude=", edits)
+                    self.assertIn("-GPS:GPSAltitudeRef=", edits)
                 else:
-                    self.assertNotIn("-GPSAltitude=", edits)
-                    self.assertNotIn("-GPSAltitudeRef=", edits)
+                    self.assertNotIn("-GPS:GPSAltitude=", edits)
+                    self.assertNotIn("-GPS:GPSAltitudeRef=", edits)
+
+    def test_xmp_capture_fix_must_be_removed_but_other_xmp_stays(self):
+        old = {
+            "XMP-exif:GPSLatitude": 10.0,
+            "XMP-exif:GPSLongitude": 20.0,
+            "XMP-exif:GPSAltitude": 5.0,
+            "XMP-exif:GPSHPositioningError": 2.0,
+            "XMP-exif:GPSDestLatitude": 9.0,
+            "XMP-dc:Description": "keep",
+            "XMP-x:XMPToolkit": "Other synthetic toolkit 1.0",
+        }
+        record = {
+            "correct_time": False,
+            "corrected": "2030-07-09T20:00:00-05:00",
+            "metadata": old,
+            "gps": {"lat": 10.0, "lon": 20.0, "altitude": None},
+        }
+        edits = app.write_args(record)
+        for tag in (
+            "GPSLatitude",
+            "GPSLongitude",
+            "GPSAltitude",
+            "GPSHPositioningError",
+        ):
+            self.assertIn(f"-XMP-exif:{tag}=", edits)
+        self.assertNotIn("-XMP-exif:GPSDestLatitude=", edits)
+        self.assertNotIn("-XMP-dc:Description=", edits)
+        self.assertIn("-XMP-x:XMPToolkit=Other synthetic toolkit 1.0", edits)
+        no_toolkit = {
+            **record,
+            "metadata": {k: v for k, v in old.items() if k != "XMP-x:XMPToolkit"},
+        }
+        self.assertIn("-XMP-x:XMPToolkit=", app.write_args(no_toolkit))
+        clean = {
+            "GPS:GPSProcessingMethod": "GPS",
+            "GPS:GPSMapDatum": "WGS-84",
+            "GPS:GPSLatitude": 10.0,
+            "GPS:GPSLatitudeRef": "N",
+            "GPS:GPSLongitude": 20.0,
+            "GPS:GPSLongitudeRef": "E",
+            "GPS:GPSDateStamp": "2030:07:10",
+            "GPS:GPSTimeStamp": "01:00:00",
+            "XMP-exif:GPSDestLatitude": 9.0,
+            "XMP-dc:Description": "keep",
+            "XMP-x:XMPToolkit": "Other synthetic toolkit 1.0",
+        }
+        app.check_metadata(record, clean)
+        with self.assertRaisesRegex(ValueError, "GPS map datum mismatch"):
+            app.check_metadata(record, {**clean, "GPS:GPSMapDatum": "Old"})
+        # Even a matching stale position or old altitude must not survive.
+        for tag in ("GPSLatitude", "GPSLongitude", "GPSAltitude"):
+            key = "XMP-exif:" + tag
+            with (
+                self.subTest(tag=tag),
+                self.assertRaisesRegex(ValueError, "Unexpected capture fix in XMP"),
+            ):
+                app.check_metadata(record, {**clean, key: old[key]})
+        with self.assertRaisesRegex(ValueError, "Unrelated metadata changed"):
+            app.check_metadata(record, {**clean, "XMP-dc:Description": "altered"})
+        no_match = {**record, "gps": None}
+        self.assertEqual(app.write_args(no_match), [])
+        app.check_metadata(no_match, old)
 
     def test_check_metadata_rejects_horizontal_error_with_or_without_altitude(self):
         base_meta = {
             "GPS:GPSProcessingMethod": "GPS",
+            "GPS:GPSMapDatum": "WGS-84",
             "GPS:GPSLatitude": 10.0,
             "GPS:GPSLatitudeRef": "N",
             "GPS:GPSLongitude": 20.0,
