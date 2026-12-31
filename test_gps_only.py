@@ -157,6 +157,14 @@ class GPSOnlyTests(unittest.TestCase):
         self.assertEqual(app.write_args(no_match), [])
         app.check_metadata(no_match, old)
 
+    def test_position_needs_both_coordinates_with_a_value(self):
+        for prefix in ("GPS:", "XMP-exif:", "XMP-iptcExt:LocationCreated"):
+            lat, lon = prefix + "GPSLatitude", prefix + "GPSLongitude"
+            with self.subTest(prefix=prefix):
+                self.assertTrue(app.has_position({lat: 0, lon: 0}))
+                self.assertFalse(app.has_position({lat: "", lon: ""}))
+                self.assertFalse(app.has_position({lat: 10}))
+
     def test_check_metadata_rejects_horizontal_error_with_or_without_altitude(self):
         base_meta = {
             "GPS:GPSProcessingMethod": "GPS",

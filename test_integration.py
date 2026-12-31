@@ -175,6 +175,12 @@ class IntegrationTests(unittest.TestCase):
                     "-XMP-exif:GPSProcessingMethod=MANUAL",
                     "-XMP-dc:Description=keep this synthetic description",
                     f"-XMP-x:XMPToolkit={toolkit}",
+                    "-XMP-iptcExt:LocationCreatedGPSLatitude=45.5",
+                    "-XMP-iptcExt:LocationCreatedGPSLongitude=65",
+                    "-XMP-iptcExt:LocationCreatedGPSAltitude=5",
+                    "-XMP-iptcExt:LocationCreatedGPSAltitudeRef#=1",
+                    "-XMP-iptcExt:LocationCreatedCity=Bern",
+                    "-XMP-iptcExt:LocationShownGPSLatitude=47",
                     "-XMP-exif:GPSDestLatitude=12.5",
                     "-XMP-exif:GPSDestLongitude=22.5",
                     str(photo),
@@ -209,22 +215,75 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(tags["GPS:GPSMapDatum"], "WGS-84")
             self.assertEqual(tags.get("XMP-x:XMPToolkit"), toolkit or None)
             self.assertEqual([k for k in tags if "GPSHPositioningError" in k], [])
-            for tag in (
-                "GPSLatitude",
-                "GPSLongitude",
-                "GPSAltitude",
-                "GPSAltitudeRef",
-                "GPSDateTime",
-                "GPSMapDatum",
-                "GPSProcessingMethod",
-            ):
-                self.assertNotIn("XMP-exif:" + tag, tags)
+            self.assertFalse(app.XMP_CAPTURE_FIX_KEYS & tags.keys())
+            self.assertEqual(tags["XMP-iptcExt:LocationCreatedCity"], "Bern")
+            self.assertEqual(tags["XMP-iptcExt:LocationShownGPSLatitude"], 47)
             self.assertEqual(
                 tags["XMP-dc:Description"], "keep this synthetic description"
             )
             self.assertEqual(tags["XMP-exif:GPSDestLatitude"], 12.5)
             self.assertEqual(tags["XMP-exif:GPSDestLongitude"], 22.5)
             self.assertEqual((root / "restored" / photo.name).read_bytes(), original)
+
+    def test_only_missing_gps_keeps_a_position_stored_only_in_xmp(self):
+        for prefix in ("XMP-exif:", "XMP-iptcExt:LocationCreated"):
+            with (
+                self.subTest(prefix=prefix),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory).resolve()
+                photos = root / "photos"
+                photos.mkdir()
+                tagged, untagged = photos / "tagged.ARW", photos / "untagged.ARW"
+                for photo in (tagged, untagged):
+                    synthetic_raw(photo, "2030:07:09 20:00:00")
+                subprocess.run(
+                    [
+                        "exiftool",
+                        "-overwrite_original",
+                        f"-{prefix}GPSLatitude=45",
+                        f"-{prefix}GPSLongitude=-75",
+                        str(tagged),
+                    ],
+                    capture_output=True,
+                    check=True,
+                )
+                original = tagged.read_bytes()
+                gpx = root / "track.gpx"
+                gpx.write_text(
+                    '<gpx><trk><trkseg><trkpt lat="10" lon="20"><time>2030-07-10T00:59:59Z</time></trkpt><trkpt lat="10" lon="20"><time>2030-07-10T01:00:01Z</time></trkpt></trkseg></trk></gpx>'
+                )
+
+                def cli(*args):
+                    return subprocess.run(
+                        [sys.executable, app.__file__, *map(str, args)],
+                        capture_output=True,
+                        check=False,
+                        text=True,
+                    )
+
+                plan = ("plan", photos, "--gps-only", "--gpx", gpx, "--backup")
+                # A plan saved before XMP positions counted selects the tagged photo too.
+                self.assertEqual(cli(*plan, root / "old").returncode, 0)
+                manifest = app.load(root / "old")
+                manifest["only_missing_gps"] = True
+                app.save(root / "old" / "manifest.json", manifest)
+                result = cli("apply", "--backup", root / "old")
+                self.assertIn("Create a new plan", result.stderr)
+                self.assertEqual(tagged.read_bytes(), original)
+
+                for args in [
+                    (*plan, root / "new", "--only-missing-gps"),
+                    ("apply", "--backup", root / "new"),
+                    ("verify", "--backup", root / "new"),
+                ]:
+                    result = cli(*args)
+                    self.assertEqual(
+                        result.returncode, 0, result.stdout + result.stderr
+                    )
+                self.assertEqual(tagged.read_bytes(), original)
+                tags = app.exif([untagged], all_tags=True)[0]
+                self.assertEqual(tags["GPS:GPSLatitude"], 10)
 
     def test_gps_match_without_altitude_clears_last_xmp_fix_and_restores(self):
         with tempfile.TemporaryDirectory() as directory:

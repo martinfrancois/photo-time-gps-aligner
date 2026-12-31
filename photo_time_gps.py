@@ -45,7 +45,15 @@ def save(path, value):
 def exif(paths, all_tags=False, gps_inventory=False):
     args = ["exiftool", "-j", "-G1", "-s", "-n", "-fast"]
     if gps_inventory:
-        args += ["-fast2", "-GPSLatitude", "-GPSLongitude", "-Error", "-Warning"]
+        args += [
+            "-fast2",
+            "-GPSLatitude",
+            "-GPSLongitude",
+            "-LocationCreatedGPSLatitude",
+            "-LocationCreatedGPSLongitude",
+            "-Error",
+            "-Warning",
+        ]
     elif not all_tags:
         args += [
             "-DateTimeOriginal",
@@ -449,7 +457,7 @@ def plan(args):
         ignored_names = [
             Path(meta["SourceFile"]).name
             for meta in exif(files, gps_inventory=True)
-            if "GPS:GPSLatitude" in meta and "GPS:GPSLongitude" in meta
+            if has_position(meta)
         ]
         files = [p for p in files if p.name not in ignored_names]
         if not files:
@@ -772,19 +780,33 @@ def reconstructed(backup, index, record, source, meta, output=None):
     return digest.hexdigest()
 
 
-# Remove stale XMP copies of the capture fix when writing the verified EXIF
-# position. Destination coordinates and unrelated XMP remain intact.
-XMP_CAPTURE_FIX_TAGS = (
-    "GPSLatitude",
-    "GPSLongitude",
-    "GPSAltitude",
-    "GPSAltitudeRef",
-    "GPSDateTime",
-    "GPSMapDatum",
-    "GPSProcessingMethod",
-    "GPSHPositioningError",
-)
-XMP_CAPTURE_FIX_KEYS = {"XMP-exif:" + tag for tag in XMP_CAPTURE_FIX_TAGS}
+# Copies of the capture position that XMP can hold. They are removed when a new EXIF
+# position is written. The place shown in the photo, its destination and all other XMP stay.
+XMP_CAPTURE_FIX_KEYS = {
+    "XMP-exif:GPSLatitude",
+    "XMP-exif:GPSLongitude",
+    "XMP-exif:GPSAltitude",
+    "XMP-exif:GPSAltitudeRef",
+    "XMP-exif:GPSDateTime",
+    "XMP-exif:GPSMapDatum",
+    "XMP-exif:GPSProcessingMethod",
+    "XMP-exif:GPSHPositioningError",
+    "XMP-iptcExt:LocationCreatedGPSLatitude",
+    "XMP-iptcExt:LocationCreatedGPSLongitude",
+    "XMP-iptcExt:LocationCreatedGPSAltitude",
+    "XMP-iptcExt:LocationCreatedGPSAltitudeRef",
+}
+
+
+def has_position(meta):
+    # XMP can hold empty values. Zero is a valid coordinate.
+    return any(
+        all(
+            meta.get(prefix + tag) not in (None, "")
+            for tag in ("GPSLatitude", "GPSLongitude")
+        )
+        for prefix in ("GPS:", "XMP-exif:", "XMP-iptcExt:LocationCreated")
+    )
 
 
 def write_args(record):
@@ -833,9 +855,8 @@ def write_args(record):
                 f"-GPS:GPSAltitudeRef#={0 if gps['altitude'] >= 0 else 1}",
             ]
         args += [
-            f"-XMP-exif:{tag}="
-            for tag in XMP_CAPTURE_FIX_TAGS
-            if "XMP-exif:" + tag in record["metadata"]
+            f"-{key}="
+            for key in sorted(XMP_CAPTURE_FIX_KEYS & record["metadata"].keys())
         ]
         # ExifTool normally replaces the XMP toolkit when editing a packet.
         # Preserve its original value (or absence) if other XMP data remains.
@@ -984,6 +1005,12 @@ def apply(args):
     backup = args.backup.resolve()
     manifest = load(backup)
     folder = Path(manifest["folder"])
+    if manifest.get("only_missing_gps") and any(
+        r["gps"] and has_position(r["metadata"]) for r in manifest["records"]
+    ):
+        raise ValueError(
+            "This --only-missing-gps plan would replace a position stored in XMP. Create a new plan."
+        )
     marker = folder / ".photo-clock-fix.json"
     if (
         marker.exists()
