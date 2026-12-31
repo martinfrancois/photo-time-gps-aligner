@@ -780,6 +780,38 @@ def reconstructed(backup, index, record, source, meta, output=None):
     return digest.hexdigest()
 
 
+# Tags that describe the quality of the old fix. A new position does not inherit
+# them, so they are cleared in EXIF and XMP when a GPS match is written.
+GPS_FIX_QUALITY_TAGS = (
+    "GPSDOP",
+    "GPSStatus",
+    "GPSMeasureMode",
+    "GPSSatellites",
+    "GPSDifferential",
+    "GPSHPositioningError",
+)
+
+# The GPS tags write_args() writes or clears. check_metadata() exempts only
+# these (plus GPSVersionID, which ExifTool may add), so a change to any other
+# GPS tag, such as a destination tag, is reported.
+GPS_WRITTEN_KEYS = {
+    "GPS:" + tag
+    for tag in (
+        "GPSLatitude",
+        "GPSLatitudeRef",
+        "GPSLongitude",
+        "GPSLongitudeRef",
+        "GPSAltitude",
+        "GPSAltitudeRef",
+        "GPSDateStamp",
+        "GPSTimeStamp",
+        "GPSMapDatum",
+        "GPSProcessingMethod",
+        "GPSVersionID",
+        *GPS_FIX_QUALITY_TAGS,
+    )
+}
+
 # Copies of the capture position that XMP can hold. They are removed when a new EXIF
 # position is written. The place shown in the photo, its destination and all other XMP stay.
 XMP_CAPTURE_FIX_KEYS = {
@@ -790,7 +822,7 @@ XMP_CAPTURE_FIX_KEYS = {
     "XMP-exif:GPSDateTime",
     "XMP-exif:GPSMapDatum",
     "XMP-exif:GPSProcessingMethod",
-    "XMP-exif:GPSHPositioningError",
+    *("XMP-exif:" + tag for tag in GPS_FIX_QUALITY_TAGS),
     "XMP-iptcExt:LocationCreatedGPSLatitude",
     "XMP-iptcExt:LocationCreatedGPSLongitude",
     "XMP-iptcExt:LocationCreatedGPSAltitude",
@@ -843,8 +875,8 @@ def write_args(record):
             f"-GPS:GPSTimeStamp={utc:%H:%M:%S}.{utc.microsecond:06d}",
             "-GPS:GPSMapDatum=WGS-84",
             f"-GPS:GPSProcessingMethod={gps.get('processing_method', 'GPS')}",
-            # Do not leave stale horizontal accuracy tags from an earlier fix.
-            "-GPS:GPSHPositioningError=",
+            # Do not leave stale fix-quality tags from an earlier fix.
+            *(f"-GPS:{tag}=" for tag in GPS_FIX_QUALITY_TAGS),
         ]
         if gps["altitude"] is None:
             # Do not leave stale altitude tags from an earlier track.
@@ -903,7 +935,7 @@ def check_metadata(record, meta):
     for key in record["metadata"].keys() | meta.keys():
         if key in allowed or key.startswith(("System:", "Composite:", "ExifTool:")):
             continue
-        if record["gps"] and (key.startswith("GPS:") or key in XMP_CAPTURE_FIX_KEYS):
+        if record["gps"] and (key in GPS_WRITTEN_KEYS or key in XMP_CAPTURE_FIX_KEYS):
             continue
         # ExifTool removes the XMP toolkit tag with an empty XMP packet.
         if (
@@ -951,6 +983,15 @@ def check_metadata(record, meta):
             raise ValueError("GPS map datum mismatch")
         if {"GPS:GPSHPositioningError", "XMP-exif:GPSHPositioningError"} & meta.keys():
             raise ValueError("Unexpected horizontal error tag")
+        stale_quality = {
+            prefix + tag
+            for prefix in ("GPS:", "XMP-exif:")
+            for tag in GPS_FIX_QUALITY_TAGS
+        } & meta.keys()
+        if stale_quality:
+            raise ValueError(
+                "Unexpected GPS fix quality tag: " + ", ".join(sorted(stale_quality))
+            )
         stale_xmp_fix = XMP_CAPTURE_FIX_KEYS & meta.keys()
         if stale_xmp_fix:
             raise ValueError(

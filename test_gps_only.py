@@ -95,6 +95,66 @@ class GPSOnlyTests(unittest.TestCase):
                     self.assertNotIn("-GPS:GPSAltitude=", edits)
                     self.assertNotIn("-GPS:GPSAltitudeRef=", edits)
 
+    def test_fix_quality_tags_cleared_and_destination_change_reported(self):
+        quality = {
+            "GPSDOP": 42,
+            "GPSStatus": "A",
+            "GPSMeasureMode": "3",
+            "GPSSatellites": "08",
+            "GPSDifferential": 1,
+        }
+        old = {
+            **{"GPS:" + tag: value for tag, value in quality.items()},
+            **{"XMP-exif:" + tag: value for tag, value in quality.items()},
+            "GPS:GPSDestLatitude": 19,
+            "GPS:GPSDestLatitudeRef": "N",
+            "GPS:GPSSpeed": 12,
+        }
+        record = {
+            "correct_time": False,
+            "corrected": "2030-07-09T20:00:00-05:00",
+            "metadata": old,
+            "gps": {"lat": 10.0, "lon": 20.0, "altitude": None},
+        }
+        edits = app.write_args(record)
+        for tag in quality:
+            self.assertIn(f"-GPS:{tag}=", edits)
+            self.assertIn(f"-XMP-exif:{tag}=", edits)
+        self.assertNotIn("-GPS:GPSDestLatitude=", edits)
+        self.assertNotIn("-GPS:GPSSpeed=", edits)
+        clean = {
+            "GPS:GPSProcessingMethod": "GPS",
+            "GPS:GPSMapDatum": "WGS-84",
+            "GPS:GPSLatitude": 10.0,
+            "GPS:GPSLatitudeRef": "N",
+            "GPS:GPSLongitude": 20.0,
+            "GPS:GPSLongitudeRef": "E",
+            "GPS:GPSDateStamp": "2030:07:10",
+            "GPS:GPSTimeStamp": "01:00:00",
+            "GPS:GPSVersionID": "2.3.0.0",
+            "GPS:GPSDestLatitude": 19,
+            "GPS:GPSDestLatitudeRef": "N",
+            "GPS:GPSSpeed": 12,
+        }
+        app.check_metadata(record, clean)
+        # A leftover quality tag is refused, in EXIF and in XMP.
+        for key in ("GPS:GPSDOP", "XMP-exif:GPSStatus"):
+            with (
+                self.subTest(key=key),
+                self.assertRaisesRegex(ValueError, "Unexpected GPS fix quality tag"),
+            ):
+                app.check_metadata(record, {**clean, key: old[key]})
+        # Tags the tool never writes are no longer exempt from the check.
+        for key, value in (
+            ("GPS:GPSDestLatitude", 1),
+            ("GPS:GPSSpeed", 99),
+        ):
+            with (
+                self.subTest(key=key),
+                self.assertRaisesRegex(ValueError, "Unrelated metadata changed"),
+            ):
+                app.check_metadata(record, {**clean, key: value})
+
     def test_xmp_capture_fix_must_be_removed_but_other_xmp_stays(self):
         old = {
             "XMP-exif:GPSLatitude": 10.0,

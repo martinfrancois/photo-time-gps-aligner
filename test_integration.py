@@ -166,6 +166,20 @@ class IntegrationTests(unittest.TestCase):
                     "-overwrite_original",
                     "-GPS:GPSHPositioningError=50",
                     "-XMP-exif:GPSHPositioningError=50",
+                    "-GPS:GPSDOP=42",
+                    "-GPS:GPSStatus#=A",
+                    "-GPS:GPSMeasureMode=3",
+                    "-GPS:GPSSatellites=08",
+                    "-GPS:GPSDifferential#=1",
+                    "-XMP-exif:GPSDOP=42",
+                    "-XMP-exif:GPSStatus#=A",
+                    "-XMP-exif:GPSMeasureMode=3",
+                    "-XMP-exif:GPSSatellites=08",
+                    "-XMP-exif:GPSDifferential#=1",
+                    "-GPS:GPSDestLatitude=19",
+                    "-GPS:GPSDestLatitudeRef=N",
+                    "-GPS:GPSSpeed=12",
+                    "-GPS:GPSSpeedRef=K",
                     "-XMP-exif:GPSLatitude=-1.5",
                     "-XMP-exif:GPSLongitude=-2.5",
                     "-XMP-exif:GPSAltitude=50",
@@ -201,7 +215,6 @@ class IntegrationTests(unittest.TestCase):
                 ("plan", photos, "--gps-only", "--gpx", gpx, "--backup", backup),
                 ("apply", "--backup", backup),
                 ("verify", "--backup", backup),
-                ("restore", "--backup", backup, "--output", root / "restored"),
             ]:
                 result = subprocess.run(
                     [sys.executable, app.__file__, *map(str, args)],
@@ -223,6 +236,49 @@ class IntegrationTests(unittest.TestCase):
             )
             self.assertEqual(tags["XMP-exif:GPSDestLatitude"], 12.5)
             self.assertEqual(tags["XMP-exif:GPSDestLongitude"], 22.5)
+            for tag in app.GPS_FIX_QUALITY_TAGS:
+                self.assertNotIn("GPS:" + tag, tags)
+                self.assertNotIn("XMP-exif:" + tag, tags)
+            self.assertEqual(tags["GPS:GPSDestLatitude"], 19)
+            self.assertEqual(tags["GPS:GPSSpeed"], 12)
+            # Verify notices a later change to a GPS tag it never writes.
+            subprocess.run(
+                [
+                    "exiftool",
+                    "-overwrite_original",
+                    "-P",
+                    "-GPS:GPSDestLatitude=1",
+                    str(photo),
+                ],
+                capture_output=True,
+                check=True,
+            )
+            result = subprocess.run(
+                [sys.executable, app.__file__, "verify", "--backup", str(backup)],
+                capture_output=True,
+                check=False,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            failures = json.loads((backup / "verification.json").read_text())[
+                "failures"
+            ]
+            self.assertIn("GPS:GPSDestLatitude", failures[0]["error"])
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    app.__file__,
+                    "restore",
+                    "--backup",
+                    str(backup),
+                    "--output",
+                    str(root / "restored"),
+                ],
+                capture_output=True,
+                check=False,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((root / "restored" / photo.name).read_bytes(), original)
 
     def test_only_missing_gps_keeps_a_position_stored_only_in_xmp(self):
