@@ -560,6 +560,12 @@ def plan(args):
             natural(p),
         )
     )
+
+    def file_identity(path):
+        st = path.stat()
+        return st.st_dev, st.st_ino
+
+    selected_identities = {file_identity(p) for p in files}
     run_id = previous["run_id"] if previous else uuid.uuid4().hex
     records = []
     for i, p in enumerate(files, 1):
@@ -589,7 +595,9 @@ def plan(args):
                 "Prefix must contain only letters, digits, underscores or hyphens"
             )
         target = folder / name
-        if target.exists() and target not in files:
+        if target.is_symlink() or (
+            target.exists() and file_identity(target) not in selected_identities
+        ):
             raise ValueError(f"Destination collision: {target}")
         if strip(by_path[p], p.stat().st_size)[1] == 0:
             raise ValueError(

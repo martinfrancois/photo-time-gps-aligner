@@ -296,6 +296,96 @@ class ClockTests(unittest.TestCase):
                     self.assertTrue(original.exists())
 
 
+class RenameCollisionTests(unittest.TestCase):
+    def plan_photo(self, root, name, prepare_target=None):
+        folder = root / "photos"
+        folder.mkdir()
+        photo = folder / name
+        photo.write_bytes(b"HEADER" + b"raw" * 100)
+        args = argparse.Namespace(
+            folder=folder,
+            backup=root / "backup",
+            reference=None,
+            actual=None,
+            timezone="UTC",
+            gpx=None,
+            extensions="ARW",
+            prefix="DSC",
+            digits=4,
+            max_gap=60,
+            resume=False,
+            rename=True,
+        )
+
+        def metadata(files, **kwargs):
+            self.assertEqual(files, [photo])
+            if prepare_target:
+                prepare_target(photo, folder / "DSC0001.ARW")
+            return [
+                {
+                    "SourceFile": str(photo),
+                    "ExifIFD:DateTimeOriginal": "2030:07:10 01:00:00",
+                    "SubIFD:StripOffsets": 6,
+                    "SubIFD:StripByteCounts": 300,
+                }
+            ]
+
+        with (
+            patch.object(fix, "exif", side_effect=metadata),
+            patch.object(fix.subprocess, "check_output", return_value="test"),
+        ):
+            fix.plan(args)
+        self.assertEqual(photo.read_bytes(), b"HEADER" + b"raw" * 100)
+        return fix.load(args.backup)
+
+    def test_rename_accepts_an_existing_selected_file_by_identity(self):
+        def alias(photo, target):
+            # A hard link exercises the same-file case on case-sensitive hosts.
+            if not target.exists():
+                os.link(photo, target)
+            self.assertTrue(os.path.samefile(photo, target))
+            self.assertNotEqual(photo, target)
+
+        for name in ("DSC0001.arw", "dsc0001.arw"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                manifest = self.plan_photo(Path(directory).resolve(), name, alias)
+                self.assertEqual(manifest["records"][0]["original"], name)
+                self.assertEqual(manifest["records"][0]["target"], "DSC0001.ARW")
+
+    def test_rename_rejects_unselected_destinations(self):
+        for kind in ("file", "directory", "symlink", "dangling_symlink"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+
+                def destination(photo, target, kind=kind, root=root):
+                    if kind == "file":
+                        target.write_bytes(b"unselected file")
+                    elif kind == "directory":
+                        target.mkdir()
+                    else:
+                        target.symlink_to(
+                            photo if kind == "symlink" else root / "missing"
+                        )
+
+                with self.assertRaisesRegex(ValueError, "Destination collision"):
+                    self.plan_photo(root, "camera.arw", destination)
+                self.assertFalse((root / "backup").exists())
+                self.assertEqual(
+                    (root / "photos" / "camera.arw").read_bytes(),
+                    b"HEADER" + b"raw" * 100,
+                )
+                if kind == "file":
+                    self.assertEqual(
+                        (root / "photos" / "DSC0001.ARW").read_bytes(),
+                        b"unselected file",
+                    )
+
+    def test_rename_to_an_unoccupied_destination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = self.plan_photo(Path(directory).resolve(), "camera.arw")
+            self.assertEqual(manifest["records"][0]["target"], "DSC0001.ARW")
+
+
 class TrackLoadTests(unittest.TestCase):
     def write_track(self, directory, body):
         path = Path(directory) / "track.gpx"

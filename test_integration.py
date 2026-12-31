@@ -56,6 +56,51 @@ def synthetic_raw(path, stamp):
 
 @unittest.skipUnless(shutil.which("exiftool"), "ExifTool required for integration test")
 class IntegrationTests(unittest.TestCase):
+    def test_case_only_rename_preserves_and_restores_synthetic_raw(self):
+        for name in ("DSC0001.arw", "dsc0001.arw"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                photos = root / "photos"
+                photos.mkdir()
+                original = photos / name
+                synthetic_raw(original, "2030:07:09 20:00:00")
+                original_bytes = original.read_bytes()
+                backup = root / "recovery"
+
+                def cli(*args):
+                    result = subprocess.run(
+                        [sys.executable, app.__file__, *map(str, args)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        result.returncode, 0, result.stdout + result.stderr
+                    )
+
+                cli("plan", photos, "--rename", "--backup", backup)
+                self.assertEqual(original.read_bytes(), original_bytes)
+                self.assertEqual(app.load(backup)["records"][0]["original"], name)
+                cli("apply", "--backup", backup)
+                self.assertEqual((photos / "DSC0001.ARW").read_bytes(), original_bytes)
+                self.assertEqual(
+                    [
+                        path.name
+                        for path in photos.iterdir()
+                        if path.suffix.lower() == ".arw"
+                    ],
+                    ["DSC0001.ARW"],
+                )
+                cli("verify", "--backup", backup)
+                self.assertEqual(
+                    json.loads((backup / "verification.json").read_text())["failures"],
+                    [],
+                )
+                cli("restore", "--backup", backup, "--output", root / "restored")
+                self.assertEqual(
+                    (root / "restored" / name).read_bytes(), original_bytes
+                )
+
     def test_fractional_actual_survives_plan_apply_verify_and_restore(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
