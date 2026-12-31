@@ -46,7 +46,10 @@ class Timeline:
                 if not coordinate:
                     raise ValueError("Invalid coordinates")
                 lat, lon = map(float, coordinate.groups())
-                accuracy = float(p.get("accuracyMeters", math.inf))
+                raw_accuracy = p.get("accuracyMeters")
+                if isinstance(raw_accuracy, bool):
+                    raise TypeError("Invalid accuracy")
+                accuracy = math.inf if raw_accuracy is None else float(raw_accuracy)
                 if not (-90 <= lat <= 90 and -180 <= lon <= 180):
                     raise ValueError("Invalid coordinates")
                 if not math.isfinite(accuracy) or not 0 < accuracy <= max_accuracy:

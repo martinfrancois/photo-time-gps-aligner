@@ -27,6 +27,19 @@ def signal(stamp, accuracy=4, point="10°, 20°", source="GPS"):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_distinguishes_null_and_malformed_accuracy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "signals.json"
+            signals = [
+                signal(f"2030-01-01T00:00:0{i}Z", accuracy=value)
+                for i, value in enumerate((4, None, True, False, "bad"))
+            ]
+            path.write_text(json.dumps({"rawSignals": signals}))
+            stats = Timeline(path).stats
+            self.assertEqual(stats["accepted"], 1)
+            self.assertEqual(stats["malformed"], 3)
+            self.assertEqual(stats["inaccurate_or_missing_accuracy"], 1)
+
     def test_accuracy_duplicates_timezone_and_gap_policy(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "synthetic.json"
