@@ -15,6 +15,21 @@ ROOT = Path(__file__).resolve().parent
 
 
 class ClockTests(unittest.TestCase):
+    def test_padded_and_invalid_subseconds(self):
+        meta = {"ExifIFD:DateTimeOriginal": "2030:01:01 00:00:00"}
+        key = "ExifIFD:SubSecTimeOriginal"
+        for raw, expected in [
+            ("50 ", 500000),
+            (" 003 ", 3000),
+            ("  ", 0),
+            ("", 0),
+            (None, 0),
+        ]:
+            with self.subTest(raw=raw):
+                self.assertEqual(fix.captured({**meta, key: raw}).microsecond, expected)
+        with self.assertRaisesRegex(ValueError, "SubSecTimeOriginal"):
+            fix.captured({**meta, key: "123456bad"})
+
     def test_clock_offset_rolls_date(self):
         source = fix.captured({"ExifIFD:DateTimeOriginal": "2030:07:10 05:53:01"})
         actual = fix.parse_iso_datetime("2030-07-09T22:54:33.27-05:00")

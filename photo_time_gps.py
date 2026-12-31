@@ -97,7 +97,10 @@ def exif(paths, all_tags=False, gps_inventory=False):
 def captured(meta):
     value = meta["ExifIFD:DateTimeOriginal"]
     result = dt.datetime.strptime(value, "%Y:%m:%d %H:%M:%S")
-    fraction = str(meta.get("ExifIFD:SubSecTimeOriginal", "0"))
+    raw = meta.get("ExifIFD:SubSecTimeOriginal")
+    fraction = "0" if raw is None else str(raw).strip() or "0"
+    if not fraction.isdecimal():
+        raise ValueError(f"Invalid SubSecTimeOriginal: {raw!r}")
     return result.replace(microsecond=int((fraction + "000000")[:6]))
 
 
