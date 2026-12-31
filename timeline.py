@@ -82,7 +82,7 @@ class Timeline:
         if result is None:
             return (
                 None,
-                reason(self.tracks, instant, max_gap)
+                reason(self.tracks, instant, max_gap, source="Timeline")
                 + f" Timeline uses measured positions with reported accuracy at most {self.max_accuracy:g} m; inferred visits/paths are excluded.",
             )
         i = bisect.bisect_left(self.times, instant.timestamp())

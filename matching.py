@@ -70,7 +70,7 @@ def match(
     interpolate,
     reason,
 ):
-    sources = getattr(tracks, "sources", [tracks])
+    sources = getattr(tracks, "sources", [tracks] if tracks else [])
     for source in sources:
         result = interpolate(source, instant, max_gap)
         if result:
@@ -78,13 +78,23 @@ def match(
             if hasattr(source, "path"):
                 result["gpx_path"] = source.path
             return result, None
+    timeline_reason = None
     if timeline:
-        result, why = timeline.match(instant, timeline_gap, interpolate, reason)
+        result, timeline_reason = timeline.match(
+            instant, timeline_gap, interpolate, reason
+        )
         if result:
             result["approximate"] = result["gap"] > max_gap
             return result, None
-    else:
-        why = reason(tracks, instant, max_gap)
+    if not sources:
+        return None, timeline_reason or reason(tracks, instant, max_gap)
+
+    def unmatched(stop_reason):
+        if timeline_reason:
+            gpx_reason = reason(tracks, instant, max_gap, source="GPX")
+            return None, f"{gpx_reason} {timeline_reason} {stop_reason}"
+        return None, f"{reason(tracks, instant, max_gap)} {stop_reason}"
+
     result = None
     for source in sources:
         result = stationary_estimate(
@@ -107,14 +117,11 @@ def match(
             ]
             center = (instant.timestamp(), result["lat"], result["lon"], None)
             if any(distance(center, p) > stationary_radius for p in evidence):
-                return (
-                    None,
-                    why + " Timeline observations contradict the GPX stop estimate.",
+                return unmatched(
+                    "Timeline observations contradict the GPX stop estimate."
                 )
             result["optional_timeline_observations"] = len(evidence)
         return result, None
-    return (
-        None,
-        why
-        + " GPX stop estimate disabled, outside a segment, or beyond its spatial/time limits.",
+    return unmatched(
+        "GPX stop estimate disabled, outside a segment, or beyond its spatial/time limits."
     )

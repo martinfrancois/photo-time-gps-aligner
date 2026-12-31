@@ -70,8 +70,17 @@ class TimelineTests(unittest.TestCase):
             self.assertEqual(result["sources"], ["GPS", "WIFI"])
             self.assertEqual(result["processing_method"], "MANUAL")
             self.assertIsNone(result["altitude"])
-            self.assertIsNone(match("2030-07-09T15:59:59+00:00")[0])
-            self.assertIsNone(match("2030-07-09T16:01:00+00:00")[0])
+            for time, expected in [
+                ("15:59:59", "Before first Timeline position by 1.00 seconds"),
+                ("16:10:01", "After last Timeline position by 1.00 seconds"),
+                ("16:01:00", "Timeline gap of 580.00 seconds exceeds 60-second limit"),
+            ]:
+                with self.subTest(time=time):
+                    result, reason = match(f"2030-07-09T{time}+00:00")
+                    self.assertIsNone(result)
+                    self.assertIn(expected, reason)
+                    self.assertIn("at most 50 m", reason)
+                    self.assertNotIn("GPS", reason)
 
     def test_unsupported_export_and_no_acceptable_points_fail(self):
         with tempfile.TemporaryDirectory() as directory:

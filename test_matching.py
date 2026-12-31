@@ -118,6 +118,39 @@ class GapTests(unittest.TestCase):
         self.assertIsNone(self.match(tracks, 150)[0])
         self.assertIsNone(self.match(tracks, 450)[0])
 
+    def test_no_track_has_no_stop_estimate_warning(self):
+        for tracks in (a.load_tracks([]), []):
+            self.assertEqual(
+                self.match(tracks, 0), (None, "No location track supplied.")
+            )
+
+    def test_unmatched_reasons_include_only_the_supplied_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "synthetic.json"
+            path.write_text(
+                json.dumps({"rawSignals": [signal("2030-01-01T00:10:00Z")]})
+            )
+            timeline = Timeline(path)
+            result, timeline_only = self.match(a.load_tracks([]), 150, timeline)
+            self.assertIsNone(result)
+            self.assertIn(
+                "Before first Timeline position by 450.00 seconds", timeline_only
+            )
+            self.assertNotIn("GPX", timeline_only)
+
+            tracks = self.tracks(policy="strict")
+            result, gpx_only = self.match(tracks, 150)
+            self.assertIsNone(result)
+            self.assertIn("300.00 seconds exceeds 60-second limit", gpx_only)
+            self.assertIn("GPX stop estimate", gpx_only)
+            self.assertNotIn("Timeline", gpx_only)
+
+            result, both = self.match(tracks, 150, timeline)
+            self.assertIsNone(result)
+            self.assertIn("GPX gap of 300.00 seconds exceeds 60-second limit", both)
+            self.assertIn(timeline_only, both)
+            self.assertEqual(both.count("GPX stop estimate"), 1)
+
     def test_timeline_is_independent_alternative(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "synthetic.json"
@@ -172,6 +205,11 @@ class GapTests(unittest.TestCase):
             result, reason = self.match(self.tracks(2400), 1200, Timeline(path))
             self.assertIsNone(result)
             self.assertIn("contradict", reason)
+            self.assertIn("GPX gap of 2400.00 seconds exceeds 60-second limit", reason)
+            self.assertIn(
+                "Timeline gap of 2280.00 seconds exceeds 600-second limit", reason
+            )
+            self.assertNotIn("estimate disabled", reason)
             # No observations during the gap do not create a dependency on Timeline.
             path.write_text(
                 json.dumps({"rawSignals": [signal("2030-01-02T00:00:00Z")]})

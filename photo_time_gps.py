@@ -287,16 +287,17 @@ def position(tracks, instant, max_gap):
     return None
 
 
-def unmatched_reason(tracks, instant, max_gap):
+def unmatched_reason(tracks, instant, max_gap, *, source="GPS"):
     if not tracks:
         return "No location track supplied."
     t = instant.timestamp()
     first = min(p[0][0] for p in tracks)
     last = max(p[-1][0] for p in tracks)
+    point = "Timeline position" if source == "Timeline" else f"{source} track point"
     if t < first:
-        return f"Before first GPS track point by {first - t:.2f} seconds."
+        return f"Before first {point} by {first - t:.2f} seconds."
     if t > last:
-        return f"After last GPS track point by {t - last:.2f} seconds."
+        return f"After last {point} by {t - last:.2f} seconds."
     for points in tracks:
         times = [p[0] for p in points]
         i = bisect.bisect_left(times, t)
@@ -305,8 +306,8 @@ def unmatched_reason(tracks, instant, max_gap):
             if gap > max_gap:
                 before = dt.datetime.fromtimestamp(times[i - 1], UTC).isoformat()
                 after = dt.datetime.fromtimestamp(times[i], UTC).isoformat()
-                return f"GPS gap of {gap:.2f} seconds exceeds {max_gap:g}-second limit; bracketing points {before} and {after}."
-    return "Between separate GPS track segments; interpolation is disabled."
+                return f"{source} gap of {gap:.2f} seconds exceeds {max_gap:g}-second limit; bracketing points {before} and {after}."
+    return f"Between separate {source} track segments; interpolation is disabled."
 
 
 def unmatched_report(backup, manifest, phase):
