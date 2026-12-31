@@ -619,7 +619,6 @@ def plan(args):
                 "target": name,
                 "stage": f".photo-clock-{run_id}-{i}{p.suffix}",
                 "corrected": corrected.isoformat(timespec="microseconds"),
-                "gps": position(tracks, corrected, args.max_gap) if tracks else None,
                 "metadata": by_path[p],
             }
         )
@@ -645,6 +644,14 @@ def plan(args):
                 r["backup_file"] = old.get("backup_file", f"{j}.gz")
     for r in records:
         r.setdefault("backup_file", r["original"] + ".gz")
+    gpx_sources = [
+        {
+            "path": source.path,
+            "creator": source.creator,
+            "sha256": hash_region(path, 0, path.stat().st_size),
+        }
+        for path, source in zip(gpx_paths, tracks.sources)
+    ]
     manifest = {
         "version": 1,
         "folder": str(folder),
@@ -659,14 +666,7 @@ def plan(args):
         "timeline_max_gap": getattr(args, "timeline_max_gap", 600),
         "gpx_gap_policy": getattr(args, "gpx_gap_policy", "auto"),
         "gpx_creator": tracks.sources[0].creator if len(gpx_paths) == 1 else None,
-        "gpx_sources": [
-            {
-                "path": source.path,
-                "creator": source.creator,
-                "sha256": hash_region(path, 0, path.stat().st_size),
-            }
-            for path, source in zip(gpx_paths, tracks.sources)
-        ],
+        "gpx_sources": gpx_sources,
         "stationary_radius": getattr(args, "stationary_radius", 50),
         "stationary_max_gap": getattr(args, "stationary_max_gap", 3600),
         "actual": args.actual,
@@ -690,9 +690,7 @@ def plan(args):
         "exiftool_version": subprocess.check_output(
             ["exiftool", "-ver"], text=True
         ).strip(),
-        "gpx_sha256": hash_region(gpx_paths[0], 0, gpx_paths[0].stat().st_size)
-        if len(gpx_paths) == 1
-        else None,
+        "gpx_sha256": gpx_sources[0]["sha256"] if len(gpx_paths) == 1 else None,
         "max_gap": args.max_gap,
         "tie_breaker": "Sony:ShutterCount" if use_shutter else "natural filename",
         "records": records,
