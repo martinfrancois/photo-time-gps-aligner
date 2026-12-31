@@ -56,9 +56,10 @@ class Timeline:
                     self.stats["inaccurate_or_missing_accuracy"] += 1
                     continue
                 # Altitude datum / vertical accuracy are unspecified, so omit altitude.
-                candidates.setdefault(t, []).append(
-                    (lat, lon, accuracy, p.get("source", "UNKNOWN"))
-                )
+                source = p.get("source")
+                if not isinstance(source, str) or not source.strip():
+                    source = "UNKNOWN"
+                candidates.setdefault(t, []).append((lat, lon, accuracy, source))
             except (ValueError, TypeError, KeyError):
                 self.stats["malformed"] += 1
         self.samples = {}

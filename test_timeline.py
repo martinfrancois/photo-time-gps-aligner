@@ -40,6 +40,28 @@ class TimelineTests(unittest.TestCase):
             self.assertEqual(stats["malformed"], 3)
             self.assertEqual(stats["inaccurate_or_missing_accuracy"], 1)
 
+    def test_missing_sources_do_not_break_interpolation(self):
+        for source in (None, "", "  ", 42):
+            with (
+                self.subTest(source=source),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                path = Path(directory) / "signals.json"
+                signals = [
+                    signal("2030-01-01T00:00:00Z"),
+                    signal("2030-01-01T00:00:20Z", source=source),
+                ]
+                path.write_text(json.dumps({"rawSignals": signals}))
+                result, reason = Timeline(path).match(
+                    dt.datetime.fromisoformat("2030-01-01T00:00:10+00:00"),
+                    60,
+                    app.position,
+                    app.unmatched_reason,
+                )
+                self.assertIsNone(reason)
+                self.assertEqual(result["sources"], ["GPS", "UNKNOWN"])
+                self.assertEqual(result["processing_method"], "MANUAL")
+
     def test_accuracy_duplicates_timezone_and_gap_policy(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "synthetic.json"
