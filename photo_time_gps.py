@@ -441,21 +441,18 @@ def plan(args):
         and p.suffix.lower() in extensions
         and not p.name.startswith(".")
     )
+    if not files:
+        raise ValueError("No matching photos found")
     ignored_names = []
-    selection_metadata = None
     if getattr(args, "only_missing_gps", False):
-        selection_metadata = exif(files, gps_inventory=True)
         ignored_names = [
             Path(meta["SourceFile"]).name
-            for meta in selection_metadata
+            for meta in exif(files, gps_inventory=True)
             if "GPS:GPSLatitude" in meta and "GPS:GPSLongitude" in meta
         ]
         files = [p for p in files if p.name not in ignored_names]
-        selection_metadata = None
-    if not files:
-        raise ValueError(
-            "No matching photos; all selected photos may already have GPS tags"
-        )
+        if not files:
+            raise ValueError("All matching photos already have GPS tags")
     reference = None
     if args.reference:
         reference = (
@@ -483,11 +480,7 @@ def plan(args):
             ):
                 raise ValueError(f"Photo changed since interrupted plan: {p}")
     else:
-        metadata = (
-            selection_metadata
-            if selection_metadata is not None
-            else exif(files, all_tags=True)
-        )
+        metadata = exif(files, all_tags=True)
     by_path = {Path(x["SourceFile"]): x for x in metadata}
     offset = (
         actual.astimezone(zone).replace(tzinfo=None) - captured(by_path[reference])

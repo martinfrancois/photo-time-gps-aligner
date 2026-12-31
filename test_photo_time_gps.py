@@ -93,6 +93,38 @@ class ClockTests(unittest.TestCase):
             self.assertIn("DSC0001.ARW", path.read_text())
             self.assertIn("Before first GPS point.", path.read_text())
 
+    def test_only_missing_gps_distinguishes_empty_and_fully_tagged_folders(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(fix, "exif") as exif,
+        ):
+            folder = Path(directory).resolve() / "photos"
+            folder.mkdir()
+            args = argparse.Namespace(
+                folder=folder,
+                backup=folder.parent / "backup",
+                gpx=[folder / "track.gpx"],
+                only_missing_gps=True,
+                reference=None,
+                actual=None,
+                timezone=None,
+                extensions="nef",
+                resume=False,
+            )
+            with self.assertRaisesRegex(ValueError, "No matching photos found"):
+                fix.plan(args)
+            exif.assert_not_called()
+            photo = folder / "image.NEF"
+            photo.touch()
+            exif.return_value = [
+                {"SourceFile": str(photo), "GPS:GPSLatitude": 0, "GPS:GPSLongitude": 0}
+            ]
+            with self.assertRaisesRegex(
+                ValueError, "All matching photos already have GPS tags"
+            ):
+                fix.plan(args)
+            exif.assert_called_once_with([photo], gps_inventory=True)
+
     def test_plan_resume_and_shutter_order_through_rollover(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory).resolve() / "photos"
