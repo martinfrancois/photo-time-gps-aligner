@@ -111,8 +111,10 @@ class ClockTests(unittest.TestCase):
                 extensions="nef",
                 resume=False,
             )
-            with self.assertRaisesRegex(ValueError, "No matching photos found"):
-                fix.plan(args)
+            for only_missing_gps in (False, True):
+                args.only_missing_gps = only_missing_gps
+                with self.assertRaisesRegex(ValueError, "No matching photos found"):
+                    fix.plan(args)
             exif.assert_not_called()
             photo = folder / "image.NEF"
             photo.touch()
