@@ -202,11 +202,11 @@ def load_track(path):
                     float(ele.text) if ele is not None else None,
                 )
             )
-        points.sort()
+        points.sort(key=lambda point: point[0])
         if any(a[0] == b[0] and a[1:] != b[1:] for a, b in itertools.pairwise(points)):
             raise ValueError("Conflicting GPX points at the same time")
         if points:
-            tracks.append(points)
+            tracks.append(list(dict.fromkeys(points)))
     if not tracks:
         raise ValueError("GPX contains no timestamped track points")
     return tracks

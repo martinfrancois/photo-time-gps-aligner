@@ -285,6 +285,17 @@ class TrackLoadTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, message):
                         fix.load_track(path)
 
+    def test_duplicate_trackpoints_with_optional_elevation(self):
+        point = '<trkpt lat="0" lon="0"><time>2030-01-01T00:00:00Z</time></trkpt>'
+        elevated = point.replace("<time>", "<ele>3</ele><time>")
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_track(directory, point + point)
+            self.assertEqual(len(fix.load_track(path)[0]), 1)
+            for pair in (point + elevated, elevated + point):
+                path = self.write_track(directory, pair)
+                with self.assertRaisesRegex(ValueError, "Conflicting GPX points"):
+                    fix.load_track(path)
+
     def test_conflicting_points_at_the_same_time_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             path = self.write_track(
