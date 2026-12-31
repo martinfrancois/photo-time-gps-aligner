@@ -93,6 +93,91 @@ class ClockTests(unittest.TestCase):
             self.assertIn("DSC0001.ARW", path.read_text())
             self.assertIn("Before first GPS point.", path.read_text())
 
+    def test_plan_rejects_unsafe_options_before_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fix, "exif") as exif:
+            root = Path(tmp)
+            defaults = {
+                "folder": root,
+                "backup": root / "backup",
+                "resume": False,
+                "timezone": "UTC",
+                "reference": None,
+                "actual": None,
+                "gpx": None,
+            }
+            clock = {"reference": Path("a.ARW"), "actual": "2030-01-01T00:00:00Z"}
+            cases = [
+                (dict(**clock, calibration=root / "cal.json"), "--calibration"),
+                ({"reference": Path("a.ARW")}, "--reference and --actual"),
+                (clock | {"actual": "2030-01-01T00:00:00"}, "explicit UTC offset"),
+                (clock | {"actual": "2030-01-01T00:00:00+03:00"}, "disagrees"),
+            ]
+            for flag in ("gps_only", "only_missing_gps"):
+                for extra in (clock, {"rename": True}):
+                    cases.append(
+                        (
+                            {flag: True, "gpx": [root / "a.gpx"], **extra},
+                            flag.replace("_", "-"),
+                        )
+                    )
+            for options, message in cases:
+                with (
+                    self.subTest(options=options),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    fix.plan(argparse.Namespace(**(defaults | options)))
+            (root / ".photo-clock-fix.json").touch()
+            for options in (clock, {"rename": True}):
+                with self.assertRaisesRegex(ValueError, "Already processed"):
+                    fix.plan(argparse.Namespace(**(defaults | options)))
+            exif.assert_not_called()
+
+    def test_plan_rejects_unsafe_photo_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve()
+            photos = [folder / "a.arw", folder / "b.arw"]
+            for path in photos:
+                path.touch()
+            args = argparse.Namespace(
+                folder=folder,
+                backup=folder / "backup",
+                resume=False,
+                timezone="UTC",
+                reference=photos[0],
+                actual="2030-01-01T00:00:00Z",
+                gpx=None,
+                extensions="arw",
+                rename=True,
+                prefix="IMG",
+                digits=2,
+            )
+            metas = [
+                {
+                    "SourceFile": str(p),
+                    "ExifIFD:DateTimeOriginal": "2030:01:01 00:00:00",
+                    "IFD0:Model": "Example",
+                    "Sony:InternalSerialNumber": str(i),
+                }
+                for i, p in enumerate(photos)
+            ]
+            with patch.object(fix, "exif", return_value=metas) as exif:
+                with self.assertRaisesRegex(ValueError, "Mixed cameras"):
+                    fix.plan(args)
+                metas[1]["Sony:InternalSerialNumber"] = "0"
+                with (
+                    patch.object(fix, "strip", return_value=(0, 0)),
+                    self.assertRaisesRegex(ValueError, "Unsupported RAW layout"),
+                ):
+                    fix.plan(args)
+
+                def inventory(*args, **kwargs):
+                    (folder / "IMG01.ARW").touch()
+                    return metas
+
+                exif.side_effect = inventory
+                with self.assertRaisesRegex(ValueError, "Destination collision"):
+                    fix.plan(args)
+
     def test_only_missing_gps_distinguishes_empty_and_fully_tagged_folders(self):
         with (
             tempfile.TemporaryDirectory() as directory,
