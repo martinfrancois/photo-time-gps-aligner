@@ -772,6 +772,21 @@ def reconstructed(backup, index, record, source, meta, output=None):
     return digest.hexdigest()
 
 
+# Remove stale XMP copies of the capture fix when writing the verified EXIF
+# position. Destination coordinates and unrelated XMP remain intact.
+XMP_CAPTURE_FIX_TAGS = (
+    "GPSLatitude",
+    "GPSLongitude",
+    "GPSAltitude",
+    "GPSAltitudeRef",
+    "GPSDateTime",
+    "GPSMapDatum",
+    "GPSProcessingMethod",
+    "GPSHPositioningError",
+)
+XMP_CAPTURE_FIX_KEYS = {"XMP-exif:" + tag for tag in XMP_CAPTURE_FIX_TAGS}
+
+
 def write_args(record):
     instant = dt.datetime.fromisoformat(record["corrected"])
     stamp = instant.strftime("%Y:%m:%d %H:%M:%S")
@@ -798,25 +813,38 @@ def write_args(record):
     if gps:
         utc = instant.astimezone(UTC)
         args += [
-            f"-GPSLatitude={abs(gps['lat']):.12f}",
-            f"-GPSLatitudeRef={'N' if gps['lat'] >= 0 else 'S'}",
-            f"-GPSLongitude={abs(gps['lon']):.12f}",
-            f"-GPSLongitudeRef={'E' if gps['lon'] >= 0 else 'W'}",
-            f"-GPSDateStamp={utc:%Y:%m:%d}",
-            f"-GPSTimeStamp={utc:%H:%M:%S}.{utc.microsecond:06d}",
-            "-GPSMapDatum=WGS-84",
-            f"-GPSProcessingMethod={gps.get('processing_method', 'GPS')}",
+            f"-GPS:GPSLatitude={abs(gps['lat']):.12f}",
+            f"-GPS:GPSLatitudeRef={'N' if gps['lat'] >= 0 else 'S'}",
+            f"-GPS:GPSLongitude={abs(gps['lon']):.12f}",
+            f"-GPS:GPSLongitudeRef={'E' if gps['lon'] >= 0 else 'W'}",
+            f"-GPS:GPSDateStamp={utc:%Y:%m:%d}",
+            f"-GPS:GPSTimeStamp={utc:%H:%M:%S}.{utc.microsecond:06d}",
+            "-GPS:GPSMapDatum=WGS-84",
+            f"-GPS:GPSProcessingMethod={gps.get('processing_method', 'GPS')}",
             # Do not leave stale horizontal accuracy tags from an earlier fix.
-            "-GPSHPositioningError=",
+            "-GPS:GPSHPositioningError=",
         ]
         if gps["altitude"] is None:
             # Do not leave stale altitude tags from an earlier track.
-            args += ["-GPSAltitude=", "-GPSAltitudeRef="]
+            args += ["-GPS:GPSAltitude=", "-GPS:GPSAltitudeRef="]
         if gps["altitude"] is not None:
             args += [
-                f"-GPSAltitude={abs(gps['altitude']):.6f}",
-                f"-GPSAltitudeRef#={0 if gps['altitude'] >= 0 else 1}",
+                f"-GPS:GPSAltitude={abs(gps['altitude']):.6f}",
+                f"-GPS:GPSAltitudeRef#={0 if gps['altitude'] >= 0 else 1}",
             ]
+        args += [
+            f"-XMP-exif:{tag}="
+            for tag in XMP_CAPTURE_FIX_TAGS
+            if "XMP-exif:" + tag in record["metadata"]
+        ]
+        # ExifTool normally replaces the XMP toolkit when editing a packet.
+        # Preserve its original value (or absence) if other XMP data remains.
+        toolkit = "XMP-x:XMPToolkit"
+        if XMP_CAPTURE_FIX_KEYS & record["metadata"].keys() and any(
+            k.startswith("XMP-") and k not in XMP_CAPTURE_FIX_KEYS and k != toolkit
+            for k in record["metadata"]
+        ):
+            args.append(f"-{toolkit}={record['metadata'].get(toolkit, '')}")
     if record.get("set_birthtime") and record.get("correct_time", True):
         args.append(f"-FileCreateDate={stamp}.{fraction}{zone}")
     if (
@@ -854,9 +882,15 @@ def check_metadata(record, meta):
     for key in record["metadata"].keys() | meta.keys():
         if key in allowed or key.startswith(("System:", "Composite:", "ExifTool:")):
             continue
-        # ExifTool clears the accuracy in XMP together with the one in EXIF.
-        if record["gps"] and (
-            key.startswith("GPS:") or key == "XMP-exif:GPSHPositioningError"
+        if record["gps"] and (key.startswith("GPS:") or key in XMP_CAPTURE_FIX_KEYS):
+            continue
+        # ExifTool removes the XMP toolkit tag with an empty XMP packet.
+        if (
+            record["gps"]
+            and key == "XMP-x:XMPToolkit"
+            and key not in meta
+            and XMP_CAPTURE_FIX_KEYS & record["metadata"].keys()
+            and not any(k.startswith("XMP-") for k in meta)
         ):
             continue
         if record["metadata"].get(key) != meta.get(key):
@@ -892,8 +926,15 @@ def check_metadata(record, meta):
             "processing_method", "GPS"
         ):
             raise ValueError("GPS processing method mismatch")
+        if meta.get("GPS:GPSMapDatum") != "WGS-84":
+            raise ValueError("GPS map datum mismatch")
         if {"GPS:GPSHPositioningError", "XMP-exif:GPSHPositioningError"} & meta.keys():
             raise ValueError("Unexpected horizontal error tag")
+        stale_xmp_fix = XMP_CAPTURE_FIX_KEYS & meta.keys()
+        if stale_xmp_fix:
+            raise ValueError(
+                "Unexpected capture fix in XMP: " + ", ".join(sorted(stale_xmp_fix))
+            )
         if record["gps"]["altitude"] is None and any(
             k in meta
             for k in (
