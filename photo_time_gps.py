@@ -591,11 +591,13 @@ def plan(args):
             corrected = (
                 capture_instant(by_path[p]).astimezone(UTC) + drift
             ).astimezone(zone)
-        # A single wall-clock offset cannot safely resolve a DST transition.
-        if (
-            correct_time
-            and drift is None
-            and corrected.utcoffset() != actual.utcoffset()
+        # A single wall-clock offset cannot resolve a skipped or repeated time.
+        elif correct_time and (
+            corrected.utcoffset() != actual.utcoffset()
+            or corrected.astimezone(UTC).astimezone(zone).replace(tzinfo=None)
+            != corrected.replace(tzinfo=None)
+            or corrected.replace(fold=0).utcoffset()
+            != corrected.replace(fold=1).utcoffset()
         ):
             raise ValueError(
                 "Photos cross a timezone offset transition; split into separate runs"

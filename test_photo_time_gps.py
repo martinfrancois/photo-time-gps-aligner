@@ -147,6 +147,49 @@ class ClockTests(unittest.TestCase):
                     fix.plan(argparse.Namespace(**(defaults | options)))
             exif.assert_not_called()
 
+    def test_direct_correction_rejects_timezone_transitions(self):
+        for actual, hours in [
+            ("2026-03-08T01:30:00-06:00", 1),  # Nonexistent 02:30
+            ("2026-11-01T00:30:00-05:00", 1),  # Ambiguous 01:30
+            ("2026-03-08T01:30:00-06:00", 2),  # Different offset at 03:30
+        ]:
+            with (
+                self.subTest(actual=actual, hours=hours),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                folder = Path(tmp).resolve()
+                metas = []
+                for name, hour in [("a.ARW", 0), ("b.ARW", hours)]:
+                    path = folder / name
+                    path.write_bytes(b"headerraw")
+                    metas.append(
+                        {
+                            "SourceFile": str(path),
+                            "ExifIFD:DateTimeOriginal": f"2026:01:01 {hour:02}:00:00",
+                            "SubIFD:StripOffsets": 6,
+                            "SubIFD:StripByteCounts": 3,
+                        }
+                    )
+                args = argparse.Namespace(
+                    folder=folder,
+                    backup=folder / "backup",
+                    reference=Path("a.ARW"),
+                    actual=actual,
+                    timezone="America/Chicago",
+                    gpx=None,
+                    extensions="ARW",
+                    prefix="DSC",
+                    digits=4,
+                    max_gap=60,
+                    resume=False,
+                )
+                with (
+                    patch.object(fix, "exif", return_value=metas),
+                    self.assertRaisesRegex(ValueError, "timezone offset transition"),
+                ):
+                    fix.plan(args)
+                self.assertFalse(args.backup.exists())
+
     def test_plan_rejects_unsafe_photo_inventory(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp).resolve()
