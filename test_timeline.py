@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,36 @@ def signal(stamp, accuracy=4, point="10°, 20°", source="GPS"):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_utf8_degree_signs_in_c_locale(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "signals.json"
+            data = {"rawSignals": [signal("2030-01-01T00:00:00Z")]}
+            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            self.assertIn("10°, 20°".encode(), path.read_bytes())
+
+            # Python chooses its default encoding at startup.
+            script = (
+                "import sys\n"
+                "from pathlib import Path\n"
+                "from timeline import Timeline\n"
+                "print(Timeline(Path(sys.argv[1])).stats['accepted'])"
+            )
+            result = subprocess.run(
+                [sys.executable, "-c", script, str(path)],
+                cwd=Path(__file__).parent,
+                env={
+                    **os.environ,
+                    "LC_ALL": "C",
+                    "PYTHONCOERCECLOCALE": "0",
+                    "PYTHONUTF8": "0",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "1")
+
     def test_distinguishes_null_and_malformed_accuracy(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "signals.json"

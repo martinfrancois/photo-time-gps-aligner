@@ -23,7 +23,7 @@ class Timeline:
     def __init__(self, path, max_accuracy=50):
         if not math.isfinite(max_accuracy) or max_accuracy <= 0:
             raise ValueError("Maximum Timeline accuracy must be positive")
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or not isinstance(data.get("rawSignals"), list):
             # The file holds the wrong export, not a wrong argument type, so this
             # stays the ValueError every other unreadable-input check raises.

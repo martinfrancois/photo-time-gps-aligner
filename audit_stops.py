@@ -124,7 +124,7 @@ def main():
     )
     args = parser.parse_args()
     result = audit(args.gpx)
-    args.output.write_text(json.dumps(result, indent=2) + "\n")
+    args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(
         f"Compared {result['stop_count']} annotated stops with {len(result['long_gaps'])} long gaps. Report: {args.output}"
     )

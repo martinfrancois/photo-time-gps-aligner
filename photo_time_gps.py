@@ -35,7 +35,7 @@ CHUNK = 8 * 1024 * 1024
 
 def save(path, value):
     temp = path.with_suffix(path.suffix + ".tmp")
-    with temp.open("w") as f:
+    with temp.open("w", encoding="utf-8") as f:
         json.dump(value, f, indent=2)
         f.flush()
         os.fsync(f.fileno())
@@ -330,7 +330,7 @@ def unmatched_report(backup, manifest, phase):
         )
     if not unmatched:
         lines.append("All photos matched GPS track points.")
-    output.write_text("\n".join(lines) + "\n")
+    output.write_text("\n".join(lines) + "\n", encoding="utf-8")
     logger.info("GPS unmatched report: %s (%d photos)", output, len(unmatched))
     print(f"GPS unmatched report: {output}", flush=True)
     return str(output)
@@ -364,8 +364,10 @@ def capture_instant(meta, timezone=None):
 
 
 def completed_marker(marker):
-    previous = json.loads(marker.read_text())
-    state = json.loads((Path(previous["backup"]) / "state.json").read_text())
+    previous = json.loads(marker.read_text(encoding="utf-8"))
+    state = json.loads(
+        (Path(previous["backup"]) / "state.json").read_text(encoding="utf-8")
+    )
     if state["phase"] != "complete":
         raise ValueError("Previous run is unfinished; resume it first")
     return previous
@@ -418,7 +420,7 @@ def plan(args):
             raise ValueError(
                 "Backup directory already exists; add --resume to continue an unfinished plan"
             )
-        previous = json.loads((backup / "manifest.json").read_text())
+        previous = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
         if previous["ready"]:
             raise ValueError(
                 "Plan is already complete; use apply with this recovery directory"
@@ -503,7 +505,7 @@ def plan(args):
     calibration = None
     drift = None
     if calibration_path:
-        calibration = json.loads(calibration_path.read_text())
+        calibration = json.loads(calibration_path.read_text(encoding="utf-8"))
         if (
             not calibration.get("ready")
             or not calibration.get("reference")
@@ -731,7 +733,7 @@ def plan(args):
 
 
 def load(backup):
-    manifest = json.loads((backup / "manifest.json").read_text())
+    manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
     if not manifest["ready"]:
         raise ValueError("Backup is incomplete; no changes are allowed")
     return manifest
@@ -1059,7 +1061,8 @@ def apply(args):
     marker = folder / ".photo-clock-fix.json"
     if (
         marker.exists()
-        and json.loads(marker.read_text())["run_id"] != manifest["run_id"]
+        and json.loads(marker.read_text(encoding="utf-8"))["run_id"]
+        != manifest["run_id"]
     ):
         old = completed_marker(marker)
         if (
@@ -1071,7 +1074,7 @@ def apply(args):
     save(marker, {"run_id": manifest["run_id"], "backup": str(backup)})
     state_path = backup / "state.json"
     state = (
-        json.loads(state_path.read_text())
+        json.loads(state_path.read_text(encoding="utf-8"))
         if state_path.exists()
         else {"written": [], "renamed": [], "phase": "write"}
     )
@@ -1158,7 +1161,10 @@ def apply(args):
                         check=False,
                         text=True,
                     )
-                with log_lock, (backup / "exiftool.log").open("a") as log:
+                with (
+                    log_lock,
+                    (backup / "exiftool.log").open("a", encoding="utf-8") as log,
+                ):
                     log.write(
                         f"{dt.datetime.now(UTC).isoformat()} file={r['original']} returncode={result.returncode}\n{result.stdout}{result.stderr}\n"
                     )
@@ -1532,6 +1538,7 @@ def main():
     log_path = args.backup.parent / f"{args.backup.name}-{stamp}-{args.command}.log"
     logging.basicConfig(
         filename=log_path,
+        encoding="utf-8",
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
         datefmt="%Y-%m-%dT%H:%M:%S%z",
@@ -1546,7 +1553,7 @@ def main():
     print(f"Operation log: {log_path}", flush=True)
     lock_path = args.backup.parent / f".{args.backup.name}.lock"
     try:
-        with lock_path.open("a") as lock:
+        with lock_path.open("a", encoding="utf-8") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
