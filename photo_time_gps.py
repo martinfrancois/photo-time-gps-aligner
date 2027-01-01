@@ -127,6 +127,11 @@ def strip(meta, size):
     return 0, 0
 
 
+def file_identity(path):
+    st = path.stat()
+    return st.st_dev, st.st_ino
+
+
 def hash_region(path, offset, length):
     digest = hashlib.sha256()
     with path.open("rb") as f:
@@ -593,10 +598,6 @@ def plan(args):
             natural(p),
         )
     )
-
-    def file_identity(path):
-        st = path.stat()
-        return st.st_dev, st.st_ino
 
     selected_identities = {file_identity(p) for p in files}
     run_id = previous["run_id"] if previous else uuid.uuid4().hex
@@ -1343,7 +1344,7 @@ def restore(args):
             candidate = folder / r[key]
             if not candidate.exists():
                 continue
-            identity = candidate.resolve()
+            identity = file_identity(candidate)
             if identity in seen_candidates:
                 continue
             seen_candidates.add(identity)
