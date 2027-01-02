@@ -1,5 +1,6 @@
 """End-to-end GPS-only checks using synthetic TIFF RAW bytes, never personal media."""
 
+import argparse
 import json
 import shutil
 import subprocess
@@ -637,24 +638,203 @@ class InterruptedRunTests(unittest.TestCase):
         self.assertEqual({p.name for p in self.photos.glob("*.ARW")}, expected)
         self.assert_restored()
 
-    def test_resume_interrupted_write(self):
-        # Generate real corrected files, then reconstruct a mid-write snapshot:
-        # one committed stage, an incomplete stage plus original, and an original.
+    def test_apply_refuses_new_dangling_target_before_staging_any_photo(self):
+        target = self.photos / self.records[-1]["target"]
+        target.symlink_to(self.root / "absent")
+        before = {p.name: p.read_bytes() for p in self.photos.glob("frame-*.ARW")}
+
+        result = self.cli(
+            "apply", "--backup", self.backup, "--workers", 1, succeeds=False
+        )
+
+        self.assertIn("collision", result.stderr.lower())
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(target.readlink(), self.root / "absent")
+        self.assertEqual(
+            {p.name: p.read_bytes() for p in self.photos.glob("frame-*.ARW")}, before
+        )
+        self.assertFalse(any((self.photos / r["stage"]).exists() for r in self.records))
+
+    def test_apply_preserves_unowned_stage_even_with_run_marker(self):
+        last = self.records[-1]
+        stage = self.photos / last["stage"]
+        stage.write_bytes(b"unrelated synthetic file")
+        manifest = app.load(self.backup)
+        app.save(
+            self.photos / ".photo-clock-fix.json",
+            {"run_id": manifest["run_id"], "backup": str(self.backup)},
+        )
+
+        result = self.cli(
+            "apply", "--backup", self.backup, "--workers", 1, succeeds=False
+        )
+
+        self.assertIn(stage.name, result.stderr)
+        self.assertIn("move", result.stderr.lower())
+        self.assertEqual(stage.read_bytes(), b"unrelated synthetic file")
+        self.assertEqual(
+            {p.name: p.read_bytes() for p in self.photos.glob("frame-*.ARW")},
+            self.originals,
+        )
+
+    def test_restore_refuses_preexisting_temp_symlink(self):
+        self.cli("apply", "--backup", self.backup, "--workers", 1)
+        output = self.root / "restored"
+        output.mkdir()
+        record = self.records[0]
+        source = self.photos / record["target"]
+        before = source.read_bytes()
+        temp = output / (record["original"] + ".restoring")
+        temp.symlink_to(source)
+
+        self.cli("restore", "--backup", self.backup, "--output", output, succeeds=False)
+
+        self.assertEqual(source.read_bytes(), before)
+        self.assertTrue(temp.is_symlink())
+        self.assertEqual(temp.readlink(), source)
+
+    def test_restore_refuses_dangling_destination_symlink(self):
+        self.cli("apply", "--backup", self.backup, "--workers", 1)
+        output = self.root / "restored"
+        output.mkdir()
+        target = output / self.records[0]["original"]
+        target.symlink_to(self.root / "missing")
+
+        self.cli("restore", "--backup", self.backup, "--output", output, succeeds=False)
+
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(target.readlink(), self.root / "missing")
+
+    def test_resume_legacy_stage_without_original(self):
+        # No ownership record: the verified stage is the only complete copy.
         self.cli("apply", "--backup", self.backup, "--workers", 1)
         first, second, third = self.records
-        first_bytes = (self.photos / first["target"]).read_bytes()
-        (self.photos / first["target"]).rename(self.photos / first["stage"])
-        for record in (second, third):
-            (self.photos / record["target"]).unlink()
-            (self.photos / record["original"]).write_bytes(
-                self.originals[record["original"]]
-            )
-        (self.photos / second["stage"]).write_bytes(b"incomplete synthetic stage")
+        corrected = {}
+        for record in (first, second):
+            target = self.photos / record["target"]
+            corrected[target] = target.read_bytes()
+            target.rename(self.photos / record["stage"])
+        (self.photos / third["target"]).unlink()
+        (self.photos / third["original"]).write_bytes(self.originals[third["original"]])
         self.journal("write", [0], [])
 
         self.assert_resumed()
-        # The already committed file must not be corrected a second time.
-        self.assertEqual((self.photos / first["target"]).read_bytes(), first_bytes)
+        for target, data in corrected.items():
+            self.assertEqual(target.read_bytes(), data)
+
+    def test_resume_legacy_stage_with_original_after_moving_collision(self):
+        first = self.records[0]
+        stage = self.photos / first["stage"]
+        stage.write_bytes(b"unrecorded partial stage")
+        self.journal("write", [], [])
+
+        result = self.cli(
+            "apply", "--backup", self.backup, "--workers", 1, succeeds=False
+        )
+        self.assertIn(stage.name, result.stderr)
+        self.assertIn("move", result.stderr.lower())
+        self.assertEqual(stage.read_bytes(), b"unrecorded partial stage")
+        self.assertEqual(
+            (self.photos / first["original"]).read_bytes(),
+            self.originals[first["original"]],
+        )
+        stage.rename(self.root / "unrecorded-stage")
+        self.assert_resumed()
+        self.assertEqual(
+            (self.root / "unrecorded-stage").read_bytes(), b"unrecorded partial stage"
+        )
+
+    def test_resume_recorded_stage_with_original(self):
+        first = self.records[0]
+        original = self.photos / first["original"]
+        stage = self.photos / first["stage"]
+        unlink = Path.unlink
+
+        def interrupt(path, *args, **kwargs):
+            if path == original:
+                raise OSError("simulated interruption before original unlink")
+            return unlink(path, *args, **kwargs)
+
+        with (
+            patch.object(Path, "unlink", interrupt),
+            self.assertRaisesRegex(OSError, "simulated interruption"),
+        ):
+            app.apply(argparse.Namespace(backup=self.backup, workers=1))
+        self.assertTrue(stage.is_file())
+        self.assertEqual(original.read_bytes(), self.originals[first["original"]])
+        self.assert_resumed()
+
+    def test_apply_refuses_target_hard_link_not_selected_as_original(self):
+        target = self.photos / self.records[-1]["target"]
+        original = self.photos / self.records[0]["original"]
+        target.hardlink_to(original)
+        before = target.read_bytes()
+        result = self.cli(
+            "apply", "--backup", self.backup, "--workers", 1, succeeds=False
+        )
+        self.assertIn("collision", result.stderr.lower())
+        self.assertEqual(target.read_bytes(), before)
+        self.assertTrue(target.samefile(original))
+        self.assertEqual(
+            {p.name: p.read_bytes() for p in self.photos.glob("frame-*.ARW")},
+            self.originals,
+        )
+        self.assertFalse(any((self.photos / r["stage"]).exists() for r in self.records))
+
+    def test_resume_refuses_replaced_recorded_stage(self):
+        first = self.records[0]
+        original = self.photos / first["original"]
+        stage = self.photos / first["stage"]
+        unlink = Path.unlink
+
+        def interrupt(path, *args, **kwargs):
+            if path == original:
+                raise OSError("simulated interruption before original unlink")
+            return unlink(path, *args, **kwargs)
+
+        with (
+            patch.object(Path, "unlink", interrupt),
+            self.assertRaisesRegex(OSError, "simulated interruption"),
+        ):
+            app.apply(argparse.Namespace(backup=self.backup, workers=1))
+        self.assertIn(
+            "0", json.loads((self.backup / "state.json").read_text())["stage_ownership"]
+        )
+        stage.rename(self.root / "owned-stage")
+        stage.write_bytes(b"unrelated replacement")
+        result = self.cli(
+            "apply", "--backup", self.backup, "--workers", 1, succeeds=False
+        )
+        self.assertIn(stage.name, result.stderr)
+        self.assertIn("move", result.stderr.lower())
+        self.assertEqual(stage.read_bytes(), b"unrelated replacement")
+        self.assertEqual(original.read_bytes(), self.originals[first["original"]])
+
+    def test_restore_preserves_preexisting_regular_temp(self):
+        self.cli("apply", "--backup", self.backup, "--workers", 1)
+        output = self.root / "restored"
+        output.mkdir()
+        temp = output / (self.records[0]["original"] + ".restoring")
+        temp.write_bytes(b"unrelated file")
+        self.cli("restore", "--backup", self.backup, "--output", output, succeeds=False)
+        self.assertEqual(temp.read_bytes(), b"unrelated file")
+        self.assertFalse((output / self.records[0]["original"]).exists())
+
+    def test_apply_rename_refuses_late_dangling_target(self):
+        self.cli("apply", "--backup", self.backup, "--workers", 1)
+        record = self.records[-1]
+        target = self.photos / record["target"]
+        stage = self.photos / record["stage"]
+        target.rename(stage)
+        before = stage.read_bytes()
+        target.symlink_to(self.root / "absent")
+        self.journal("rename", [0, 1, 2], [0, 1])
+        result = self.cli(
+            "apply", "--backup", self.backup, "--workers", 1, succeeds=False
+        )
+        self.assertIn("collision", result.stderr.lower())
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(stage.read_bytes(), before)
 
     def test_resume_interrupted_rename(self):
         self.cli("apply", "--backup", self.backup, "--workers", 1)

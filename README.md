@@ -177,7 +177,7 @@ The run directory contains:
 
 Timestamped operation logs sit beside the recovery directory, so planning failures are logged even before that directory exists. They record arguments, software versions, per-file progress, completion status and full error tracebacks. `exiftool.log` includes timestamps, filenames, return codes, warnings and writer output. Logs contain private local paths and metadata; keep them out of public repositories.
 
-Do not delete an incomplete backup and assume work succeeded. If planning is interrupted, photos are untouched. Repeat the same `plan` command with `--resume` to reuse completed backups. The script checks the inventory, sizes and modification times before reusing saved metadata. It can also start a new plan in a new backup directory. If applying is interrupted, resume using the same backup directory.
+Do not delete an incomplete backup and assume work succeeded. If planning is interrupted, photos are untouched. Repeat the same `plan` command with `--resume` to reuse completed backups. The script checks the inventory, sizes and modification times before reusing saved metadata. It can also start a new plan in a new backup directory. If applying is interrupted, resume using the same backup directory. If the original photo and an unrecognized staging file both exist, `apply` refuses to remove that staging file. Move the named file out of the photo folder (do not delete it) and run `apply` again. If the original is missing, preserve the stage: it may be the only complete copy, and `apply` will verify it before resuming.
 
 ## Synthetic example
 

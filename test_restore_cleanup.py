@@ -174,7 +174,7 @@ class RestoreCleanupTests(unittest.TestCase):
 
             with (
                 patch.object(fix, "exif", return_value=[meta]),
-                self.assertRaises(IsADirectoryError),
+                self.assertRaises(FileExistsError),
             ):
                 fix.restore(args)
 

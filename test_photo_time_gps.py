@@ -532,6 +532,11 @@ class ClockTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "ExifTool failed"):
                         fix.apply(args)
                     self.assertTrue(original.exists())
+                    # The mock writes output even when ExifTool fails. Keep that
+                    # unrecorded stage outside the folder for the next independent case.
+                    (folder / ".stage-DSC0001.ARW").rename(
+                        root / f"failed-stage-{failure.split(':', 1)[0].split()[0]}"
+                    )
 
 
 class RenameCollisionTests(unittest.TestCase):

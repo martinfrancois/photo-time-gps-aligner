@@ -15,6 +15,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -1067,6 +1068,39 @@ def check_metadata(record, meta):
             raise ValueError("GPS time mismatch")
 
 
+def path_exists(path):
+    # Path.exists() returns false for a dangling symlink.
+    return path.is_symlink() or path.exists()
+
+
+def stage_signature(stage, sha256=None):
+    st = stage.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Staged photo is not a regular file: {stage}")
+    # Verify the file identity and its exact bytes, not merely the run marker
+    # or a predictable name. ctime also detects an inode reused at this path.
+    return {
+        "device": st.st_dev,
+        "inode": st.st_ino,
+        "ctime_ns": st.st_ctime_ns,
+        "sha256": sha256 if sha256 is not None else hash_region(stage, 0, st.st_size),
+    }
+
+
+def check_retry_stage(stage, receipt):
+    if (
+        receipt is not None
+        and not stage.is_symlink()
+        and stage.is_file()
+        and stage_signature(stage) == receipt
+    ):
+        return
+    raise ValueError(
+        f"Unrecognized staging file: {stage}. Move it out of the photo folder "
+        "and run apply again; the original photo is still present."
+    )
+
+
 def apply(args):
     backup = args.backup.resolve()
     manifest = load(backup)
@@ -1131,7 +1165,39 @@ def apply(args):
     if unexpected:
         raise ValueError(f"New photos appeared after planning: {unexpected[:5]}")
     if state["phase"] == "write":
+        # Targets may currently be originals selected for this run (including
+        # case-only renames). All other existing targets are collisions.
+        remaining_originals = {
+            folder / r["original"]
+            for i, r in enumerate(records)
+            if i not in state["written"]
+        }
+        original_identities = {
+            file_identity(original)
+            for original in remaining_originals
+            if original.is_file() and not original.is_symlink()
+        }
+        directory_entries = set(folder.iterdir())
+        for r in records:
+            target = folder / r["target"]
+            if target.is_symlink() or (
+                target.exists()
+                and (
+                    file_identity(target) not in original_identities
+                    or (
+                        target in directory_entries
+                        and target not in remaining_originals
+                    )
+                )
+            ):
+                raise ValueError(f"Rename collision: {target}")
+        ownership = state.setdefault("stage_ownership", {})
+        for i, r in enumerate(records):
+            original, stage = folder / r["original"], folder / r["stage"]
+            if i not in state["written"] and original.exists() and path_exists(stage):
+                check_retry_stage(stage, ownership.get(str(i)))
         log_lock = threading.Lock()
+        state_lock = threading.Lock()
 
         def process(i, r):
             logger.info(
@@ -1159,11 +1225,19 @@ def apply(args):
                     != r["backup"]["sha256"]
                 ):
                     raise ValueError(f"Original changed since backup: {original}")
-                if stage.exists():
-                    stage.unlink()  # Original verified; safely retry an interrupted write.
+                if path_exists(stage):
+                    check_retry_stage(stage, ownership.get(str(i)))
+                    # Retire the old receipt before retrying. A newly created
+                    # but unfinished stage must not inherit old ownership.
+                    with state_lock:
+                        del ownership[str(i)]
+                        save(state_path, state)
+                    stage.unlink()  # Verified original and recorded stage; safe retry.
                 edits = write_args(r)
                 if not r.get("correct_time", True) and not r["gps"]:
-                    shutil.copy2(original, stage)
+                    with original.open("rb") as source, stage.open("xb") as out:
+                        shutil.copyfileobj(source, out, CHUNK)
+                    shutil.copystat(original, stage)
                     if r.get("set_birthtime"):
                         result = subprocess.run(
                             ["exiftool"] + edits + [str(stage)],
@@ -1195,11 +1269,20 @@ def apply(args):
                     r"^(?:Error\s*:|Warning:\s+Error\b)", result.stderr, re.MULTILINE
                 ):
                     raise ValueError(f"ExifTool failed for {original}: {result.stderr}")
-            elif not stage.exists():
+            elif not path_exists(stage):
                 raise ValueError(f"Both original and staged photo missing: {original}")
+            if stage.is_symlink() or not stage.is_file():
+                raise ValueError(f"Staged photo is not a regular file: {stage}")
             meta = exif([stage], all_tags=True)[0]
             check_metadata(r, meta)
             reconstructed(backup, i, r, stage, meta)
+            # Hash before setting final dates so this additional read cannot
+            # disturb the saved access time of an unchanged GPS-only photo.
+            stage_sha256 = (
+                hash_region(stage, 0, stage.stat().st_size)
+                if original.exists()
+                else None
+            )
             if r.get("correct_time", True):
                 os.utime(
                     stage, (dt.datetime.fromisoformat(r["corrected"]).timestamp(),) * 2
@@ -1211,6 +1294,13 @@ def apply(args):
             with stage.open("rb") as f:
                 os.fsync(f.fileno())
             if original.exists():
+                # Save ownership before unlinking the original. If interrupted
+                # before this journal write, the unrecorded stage is ambiguous:
+                # refuse to delete it, but leave the verified original intact.
+                receipt = stage_signature(stage, stage_sha256)
+                with state_lock:
+                    ownership[str(i)] = receipt
+                    save(state_path, state)
                 original.unlink()
             return i
 
@@ -1223,9 +1313,10 @@ def apply(args):
         try:
             for future in as_completed(futures):
                 i = future.result()
-                state["written"].append(i)
-                save(state_path, state)
-                count = len(state["written"])
+                with state_lock:
+                    state["written"].append(i)
+                    save(state_path, state)
+                    count = len(state["written"])
                 if count % 10 == 0 or count == len(records):
                     print(f"Corrected and verified {count}/{len(records)}", flush=True)
         finally:
@@ -1238,11 +1329,13 @@ def apply(args):
             if i in state["renamed"]:
                 continue
             stage, target = folder / r["stage"], folder / r["target"]
-            if stage.exists():
-                if target.exists():
+            if path_exists(stage):
+                if stage.is_symlink() or not stage.is_file():
+                    raise ValueError(f"Staged photo is not a regular file: {stage}")
+                if path_exists(target):
                     raise ValueError(f"Rename collision: {target}")
                 stage.rename(target)
-            elif not target.exists():
+            elif target.is_symlink() or not target.exists():
                 raise ValueError(f"Rename input missing: {stage}")
             state["renamed"].append(i)
             save(state_path, state)
@@ -1331,6 +1424,8 @@ def restore(args):
     destination.mkdir(parents=True, exist_ok=True)
     for i, r in enumerate(manifest["records"]):
         target = destination / r["original"]
+        if target.is_symlink():
+            raise ValueError(f"Restore destination is a symlink: {target}")
         if target.exists():
             if hash_region(target, 0, target.stat().st_size) == r["backup"]["sha256"]:
                 continue
@@ -1361,7 +1456,7 @@ def restore(args):
         temp = target.with_suffix(target.suffix + ".restoring")
         opened = False
         try:
-            with temp.open("wb") as out:
+            with temp.open("xb") as out:
                 opened = True
                 reconstructed(backup, i, r, source, meta, out)
                 out.flush()
@@ -1383,6 +1478,8 @@ def restore(args):
                 )
             os.utime(temp, ns=(r["backup"]["atime_ns"], r["backup"]["mtime_ns"]))
             os.chmod(temp, r["backup"]["mode"] & 0o777)
+            if path_exists(target):
+                raise ValueError(f"Restore destination collision: {target}")
             temp.rename(target)
         except BaseException:
             if opened:
