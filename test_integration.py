@@ -836,6 +836,296 @@ class InterruptedRunTests(unittest.TestCase):
         self.assertTrue(target.is_symlink())
         self.assertEqual(stage.read_bytes(), before)
 
+    def interrupt_before_first_rename(self):
+        with (
+            patch.object(Path, "rename", side_effect=OSError("simulated")),
+            self.assertRaisesRegex(OSError, "simulated"),
+        ):
+            app.apply(argparse.Namespace(backup=self.backup, workers=1))
+
+    def test_resume_refuses_stage_replaced_before_rename(self):
+        self.interrupt_before_first_rename()
+        stage = self.photos / self.records[0]["stage"]
+        stage.rename(self.root / "owned-stage")
+        stage.write_bytes(b"unrelated replacement")
+
+        result = self.cli(
+            "apply", "--backup", self.backup, "--workers", 1, succeeds=False
+        )
+
+        self.assertIn(stage.name, result.stderr)
+        self.assertEqual(stage.read_bytes(), b"unrelated replacement")
+        stage.unlink()
+        (self.root / "owned-stage").rename(stage)
+        self.assert_resumed()
+
+    def test_resume_refuses_unrelated_target_without_stage(self):
+        self.interrupt_before_first_rename()
+        first = self.records[0]
+        stage, target = self.photos / first["stage"], self.photos / first["target"]
+        stage.rename(self.root / "owned-stage")
+        target.write_bytes(b"unrelated file")
+
+        result = self.cli(
+            "apply", "--backup", self.backup, "--workers", 1, succeeds=False
+        )
+
+        self.assertIn(target.name, result.stderr)
+        self.assertEqual(target.read_bytes(), b"unrelated file")
+        target.unlink()
+        (self.root / "owned-stage").rename(stage)
+        self.assert_resumed()
+
+    def test_resume_refuses_changed_stage_whose_original_is_gone(self):
+        self.interrupt_before_first_rename()
+        state = json.loads((self.backup / "state.json").read_text())
+        # Interrupted after the original was removed, before the journal entry.
+        state.update(phase="write", written=[1, 2])
+        app.save(self.backup / "state.json", state)
+        stage = self.photos / self.records[0]["stage"]
+        owned = stage.read_bytes()
+        stage.write_bytes(owned + b"extra")
+
+        result = self.cli(
+            "apply", "--backup", self.backup, "--workers", 1, succeeds=False
+        )
+
+        self.assertIn(stage.name, result.stderr)
+        self.assertEqual(stage.read_bytes(), owned + b"extra")
+        stage.write_bytes(owned)
+        self.assert_resumed()
+
+    def check_hard_linked_stage(self, phase, written):
+        self.interrupt_before_first_rename()
+        state = json.loads((self.backup / "state.json").read_text())
+        state.update(phase=phase, written=written)
+        app.save(self.backup / "state.json", state)
+        stage = self.photos / self.records[0]["stage"]
+        copy = self.root / "independent-copy"
+        copy.write_bytes(stage.read_bytes())
+        copy.chmod(0o400)
+        stage.unlink()
+        stage.hardlink_to(copy)
+        before = copy.stat()
+
+        result = self.cli(
+            "apply", "--backup", self.backup, "--workers", 1, succeeds=False
+        )
+
+        self.assertIn("another hard link", result.stderr)
+        self.assertTrue(stage.samefile(copy))
+        self.assertEqual(copy.stat().st_mode, before.st_mode)
+        self.assertEqual(copy.stat().st_mtime_ns, before.st_mtime_ns)
+        # Following the advice finishes the run.
+        stage.unlink()
+        stage.write_bytes(copy.read_bytes())
+        self.assert_resumed()
+
+    def test_write_phase_refuses_stage_hard_linked_elsewhere(self):
+        self.check_hard_linked_stage("write", [1, 2])
+
+    def test_rename_phase_refuses_stage_hard_linked_elsewhere(self):
+        self.check_hard_linked_stage("rename", [0, 1, 2])
+
+    def test_resume_refuses_target_that_appears_while_stage_is_checked(self):
+        self.interrupt_before_first_rename()
+        target = self.photos / self.records[0]["target"]
+        read = app.hash_region
+
+        def appear(*args):
+            target.write_bytes(b"unrelated file")
+            return read(*args)
+
+        with (
+            patch.object(app, "hash_region", appear),
+            self.assertRaisesRegex(ValueError, "Rename collision"),
+        ):
+            app.apply(argparse.Namespace(backup=self.backup, workers=1))
+
+        self.assertEqual(target.read_bytes(), b"unrelated file")
+        target.unlink()
+        self.assert_resumed()
+
+    def test_restore_ignores_symlink_at_stage(self):
+        self.cli("apply", "--backup", self.backup, "--workers", 1)
+        (self.root / "empty").touch()
+        (self.photos / self.records[0]["stage"]).symlink_to(self.root / "empty")
+        self.assert_restored()
+
+    def test_resume_keeps_original_that_appears_during_verification(self):
+        self.interrupt_before_first_rename()
+        self.journal("write", [1, 2], [])
+        original = self.photos / self.records[0]["original"]
+        read = app.exif
+
+        def appear(*args, **kwargs):
+            original.write_bytes(b"new unrelated file")
+            return read(*args, **kwargs)
+
+        with patch.object(app, "exif", appear):
+            app.apply(argparse.Namespace(backup=self.backup, workers=1))
+
+        self.assertEqual(original.read_bytes(), b"new unrelated file")
+
+    def test_resume_reapplies_birthtime_on_verified_copy(self):
+        for phase, written in (("write", [1, 2]), ("rename", [0, 1, 2])):
+            with self.subTest(phase=phase):
+                self.setUp()
+                self.interrupt_before_first_rename()
+                manifest = app.load(self.backup)
+                for idx, record in enumerate(manifest["records"]):
+                    record["set_birthtime"] = idx == 0
+                app.save(self.backup / "manifest.json", manifest)
+                state = json.loads((self.backup / "state.json").read_text())
+                state.update(phase=phase, written=written)
+                app.save(self.backup / "state.json", state)
+                stage = self.photos / self.records[0]["stage"]
+                copy_bytes = stage.read_bytes()
+                stage.unlink()
+                stage.write_bytes(copy_bytes)
+                real_run = subprocess.run
+                birthtime_calls = []
+
+                def intercept(
+                    cmd,
+                    *args,
+                    _real_run=real_run,
+                    _calls=birthtime_calls,
+                    **kwargs,
+                ):
+                    if cmd[:1] == ["exiftool"] and any(
+                        str(a).startswith("-FileCreateDate=") for a in cmd
+                    ):
+                        _calls.append(cmd)
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return _real_run(cmd, *args, **kwargs)
+
+                with patch.object(app.subprocess, "run", side_effect=intercept):
+                    app.apply(argparse.Namespace(backup=self.backup, workers=1))
+
+                self.assertEqual(len(birthtime_calls), 1)
+                self.assertIn(str(stage), birthtime_calls[0])
+                self.assertTrue(
+                    any(a.startswith("-FileCreateDate=") for a in birthtime_calls[0])
+                )
+                self.tearDown()
+
+    def test_legacy_rename_refuses_unrelated_stage(self):
+        self.interrupt_before_first_rename()
+        state = json.loads((self.backup / "state.json").read_text())
+        state.pop("stage_ownership", None)
+        app.save(self.backup / "state.json", state)
+        stage = self.photos / self.records[0]["stage"]
+        stage.rename(self.root / "owned-stage")
+        stage.write_bytes(b"unrelated replacement")
+
+        self.cli("apply", "--backup", self.backup, "--workers", 1, succeeds=False)
+
+        self.assertEqual(stage.read_bytes(), b"unrelated replacement")
+        self.assertFalse((self.photos / self.records[0]["target"]).exists())
+        stage.unlink()
+        (self.root / "owned-stage").rename(stage)
+        self.assert_resumed()
+
+    def test_legacy_rename_refuses_unrelated_target_without_stage(self):
+        self.interrupt_before_first_rename()
+        state = json.loads((self.backup / "state.json").read_text())
+        state.pop("stage_ownership", None)
+        app.save(self.backup / "state.json", state)
+        first = self.records[0]
+        stage, target = self.photos / first["stage"], self.photos / first["target"]
+        stage.rename(self.root / "owned-stage")
+        target.write_bytes(b"unrelated file")
+
+        self.cli("apply", "--backup", self.backup, "--workers", 1, succeeds=False)
+
+        self.assertEqual(target.read_bytes(), b"unrelated file")
+        target.unlink()
+        (self.root / "owned-stage").rename(stage)
+        self.assert_resumed()
+
+    def test_legacy_stage_hard_linked_elsewhere_refused(self):
+        for phase, written in (("write", [1, 2]), ("rename", [0, 1, 2])):
+            with self.subTest(phase=phase):
+                self.setUp()
+                self.interrupt_before_first_rename()
+                state = json.loads((self.backup / "state.json").read_text())
+                state.pop("stage_ownership", None)
+                state.update(phase=phase, written=written)
+                app.save(self.backup / "state.json", state)
+                stage = self.photos / self.records[0]["stage"]
+                copy = self.root / "independent-copy"
+                copy.write_bytes(stage.read_bytes())
+                copy.chmod(0o400)
+                stage.unlink()
+                stage.hardlink_to(copy)
+                before = copy.stat()
+
+                result = self.cli(
+                    "apply", "--backup", self.backup, "--workers", 1, succeeds=False
+                )
+
+                self.assertIn("another hard link", result.stderr)
+                self.assertTrue(stage.samefile(copy))
+                self.assertEqual(copy.stat().st_mode, before.st_mode)
+                self.assertEqual(copy.stat().st_mtime_ns, before.st_mtime_ns)
+                stage.unlink()
+                stage.write_bytes(copy.read_bytes())
+                self.assert_resumed()
+                self.tearDown()
+
+    def test_apply_refuses_symlink_original(self):
+        first = self.records[0]
+        original = self.photos / first["original"]
+        outside = self.root / "outside.ARW"
+        outside.write_bytes(original.read_bytes())
+        original.unlink()
+        original.symlink_to(outside)
+
+        result = self.cli(
+            "apply", "--backup", self.backup, "--workers", 1, succeeds=False
+        )
+
+        self.assertIn("symlink", result.stderr)
+        self.assertTrue(original.is_symlink())
+        self.assertEqual(original.readlink(), outside)
+        self.assertEqual(outside.read_bytes(), self.originals[first["original"]])
+
+    def test_save_leaves_preexisting_predictable_tmp_untouched(self):
+        sentinel = self.photos / ".photo-clock-fix.json.tmp"
+        sentinel.write_bytes(b"keep me")
+
+        self.cli("apply", "--backup", self.backup, "--workers", 1)
+
+        self.assertEqual(sentinel.read_bytes(), b"keep me")
+
+    def test_resume_restores_dates_and_mode_on_copied_target_and_refuses_hard_link(
+        self,
+    ):
+        self.interrupt_before_first_rename()
+        first = self.records[0]
+        stage, target = self.photos / first["stage"], self.photos / first["target"]
+        copy = self.root / "copied-target"
+        copy.write_bytes(stage.read_bytes())
+        copy.chmod(0o400)
+        stage.unlink()
+        target.hardlink_to(copy)
+        before = copy.stat()
+
+        result = self.cli(
+            "apply", "--backup", self.backup, "--workers", 1, succeeds=False
+        )
+
+        self.assertIn("another hard link", result.stderr)
+        self.assertEqual(copy.stat().st_mode, before.st_mode)
+        self.assertEqual(copy.stat().st_mtime_ns, before.st_mtime_ns)
+
+        # Following the advice puts an independent copy at target; apply restores dates/mode.
+        target.unlink()
+        target.write_bytes(copy.read_bytes())
+        target.chmod(0o600)
+        self.assert_resumed()
+
     def test_resume_interrupted_rename(self):
         self.cli("apply", "--backup", self.backup, "--workers", 1)
         corrected = {

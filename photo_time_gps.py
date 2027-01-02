@@ -18,6 +18,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
 import xml.etree.ElementTree as ET
@@ -43,12 +44,26 @@ CHUNK = 8 * 1024 * 1024
 
 
 def save(path, value):
-    temp = path.with_suffix(path.suffix + ".tmp")
-    with temp.open("w", encoding="utf-8") as f:
-        json.dump(value, f, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(temp, path)
+    path = Path(path)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            temp = Path(f.name)
+            json.dump(value, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+        raise
 
 
 def exif(paths, all_tags=False, gps_inventory=False):
@@ -867,6 +882,22 @@ def has_position(meta):
     )
 
 
+def file_create_date_arg(record):
+    if not record.get("set_birthtime"):
+        return None
+    if record.get("correct_time", True):
+        instant = dt.datetime.fromisoformat(record["corrected"])
+        stamp = instant.strftime("%Y:%m:%d %H:%M:%S")
+        fraction = f"{instant.microsecond:06d}"
+        zone = instant.strftime("%z")
+        zone = zone[:3] + ":" + zone[3:]
+        return f"-FileCreateDate={stamp}.{fraction}{zone}"
+    if record["backup"].get("birthtime") is not None:
+        birth = dt.datetime.fromtimestamp(record["backup"]["birthtime"], UTC)
+        return f"-FileCreateDate={birth:%Y:%m:%d %H:%M:%S}+00:00"
+    return None
+
+
 def write_args(record):
     instant = dt.datetime.fromisoformat(record["corrected"])
     stamp = instant.strftime("%Y:%m:%d %H:%M:%S")
@@ -924,15 +955,9 @@ def write_args(record):
             for k in record["metadata"]
         ):
             args.append(f"-{toolkit}={record['metadata'].get(toolkit, '')}")
-    if record.get("set_birthtime") and record.get("correct_time", True):
-        args.append(f"-FileCreateDate={stamp}.{fraction}{zone}")
-    if (
-        not record.get("correct_time", True)
-        and record.get("set_birthtime")
-        and record["backup"].get("birthtime") is not None
-    ):
-        birth = dt.datetime.fromtimestamp(record["backup"]["birthtime"], UTC)
-        args.append(f"-FileCreateDate={birth:%Y:%m:%d %H:%M:%S}+00:00")
+    create_date = file_create_date_arg(record)
+    if create_date is not None:
+        args.append(create_date)
     return args
 
 
@@ -1133,12 +1158,15 @@ def apply(args):
     )
     records = manifest["records"]
     if "filesystem_dates_prepared" not in manifest:
-        for record in records:
+        for i, record in enumerate(records):
             original = folder / record["original"]
-            if "birthtime" not in record["backup"] and original.exists():
-                record["backup"]["birthtime"] = getattr(
-                    original.stat(), "st_birthtime", None
-                )
+            if "birthtime" not in record["backup"]:
+                if i not in state["written"] and original.is_symlink():
+                    raise ValueError(f"Original photo is a symlink: {original}")
+                if not original.is_symlink() and original.exists():
+                    record["backup"]["birthtime"] = getattr(
+                        original.stat(), "st_birthtime", None
+                    )
             # SetFile restores the old creation date for GPS-only rewrites.
             record["set_birthtime"] = bool(
                 sys.platform == "darwin"
@@ -1164,6 +1192,61 @@ def apply(args):
     ]
     if unexpected:
         raise ValueError(f"New photos appeared after planning: {unexpected[:5]}")
+    ownership = state.setdefault("stage_ownership", {})
+    # Files of an earlier run may have been replaced since it was interrupted.
+    written_before = set(state["written"])
+    log_lock = threading.Lock()
+
+    def verify_resumed_photo(i, r, path):
+        receipt = ownership.get(str(i))
+        if receipt is not None:
+            if hash_region(path, 0, path.stat().st_size) != receipt["sha256"]:
+                raise ValueError(f"Photo changed since this run wrote it: {path}")
+            return
+        meta = exif([path], all_tags=True)[0]
+        check_metadata(r, meta)
+        reconstructed(backup, i, r, path, meta)
+
+    def set_dates_and_mode(r, stage, restore_birthtime=False):
+        if restore_birthtime:
+            create_date = file_create_date_arg(r)
+            if create_date is not None:
+                result = subprocess.run(
+                    ["exiftool", create_date, str(stage)],
+                    capture_output=True,
+                    check=False,
+                    text=True,
+                )
+                with (
+                    log_lock,
+                    (backup / "exiftool.log").open("a", encoding="utf-8") as log,
+                ):
+                    log.write(
+                        f"{dt.datetime.now(UTC).isoformat()} file={r['original']} returncode={result.returncode}\n{result.stdout}{result.stderr}\n"
+                    )
+                if result.returncode or re.search(
+                    r"^(?:Error\s*:|Warning:\s+Error\b)", result.stderr, re.MULTILINE
+                ):
+                    raise ValueError(f"ExifTool failed for {stage}: {result.stderr}")
+        if r.get("correct_time", True):
+            os.utime(
+                stage, (dt.datetime.fromisoformat(r["corrected"]).timestamp(),) * 2
+            )
+        else:
+            os.utime(stage, ns=(r["backup"]["atime_ns"], r["backup"]["mtime_ns"]))
+        os.chmod(stage, r["backup"]["mode"] & 0o777)
+
+    def check_resumed_stage(i, r, stage, verify_legacy=True):
+        # Inode numbers can change on exFAT, so they can't identify the stage.
+        # A second hard link shows that the file is also used elsewhere.
+        if stage.stat().st_nlink > 1:
+            raise ValueError(
+                f"Staged photo has another hard link: {stage}. Put a separate copy "
+                "of it at this path and run apply again."
+            )
+        if verify_legacy or str(i) in ownership:
+            verify_resumed_photo(i, r, stage)
+
     if state["phase"] == "write":
         # Targets may currently be originals selected for this run (including
         # case-only renames). All other existing targets are collisions.
@@ -1191,12 +1274,18 @@ def apply(args):
                 )
             ):
                 raise ValueError(f"Rename collision: {target}")
-        ownership = state.setdefault("stage_ownership", {})
         for i, r in enumerate(records):
             original, stage = folder / r["original"], folder / r["stage"]
-            if i not in state["written"] and original.exists() and path_exists(stage):
-                check_retry_stage(stage, ownership.get(str(i)))
-        log_lock = threading.Lock()
+            if i not in state["written"]:
+                if original.is_symlink():
+                    raise ValueError(f"Original photo is a symlink: {original}")
+                if original.exists():
+                    if not original.is_file():
+                        raise ValueError(
+                            f"Original photo is not a regular file: {original}"
+                        )
+                    if path_exists(stage):
+                        check_retry_stage(stage, ownership.get(str(i)))
         state_lock = threading.Lock()
 
         def process(i, r):
@@ -1219,7 +1308,15 @@ def apply(args):
                     r["gps"].get("approximate", False),
                 )
             original, stage = folder / r["original"], folder / r["stage"]
-            if original.exists():
+            if original.is_symlink():
+                raise ValueError(f"Original photo is a symlink: {original}")
+            # An original that appears later is unverified and must be kept.
+            has_original = original.exists()
+            if has_original:
+                if not original.is_file():
+                    raise ValueError(
+                        f"Original photo is not a regular file: {original}"
+                    )
                 if (
                     hash_region(original, 0, original.stat().st_size)
                     != r["backup"]["sha256"]
@@ -1273,27 +1370,21 @@ def apply(args):
                 raise ValueError(f"Both original and staged photo missing: {original}")
             if stage.is_symlink() or not stage.is_file():
                 raise ValueError(f"Staged photo is not a regular file: {stage}")
+            if not has_original:
+                check_resumed_stage(i, r, stage, verify_legacy=False)
             meta = exif([stage], all_tags=True)[0]
             check_metadata(r, meta)
             reconstructed(backup, i, r, stage, meta)
             # Hash before setting final dates so this additional read cannot
             # disturb the saved access time of an unchanged GPS-only photo.
             stage_sha256 = (
-                hash_region(stage, 0, stage.stat().st_size)
-                if original.exists()
-                else None
+                hash_region(stage, 0, stage.stat().st_size) if has_original else None
             )
-            if r.get("correct_time", True):
-                os.utime(
-                    stage, (dt.datetime.fromisoformat(r["corrected"]).timestamp(),) * 2
-                )
-            else:
-                os.utime(stage, ns=(r["backup"]["atime_ns"], r["backup"]["mtime_ns"]))
-            os.chmod(stage, r["backup"]["mode"] & 0o777)
+            set_dates_and_mode(r, stage, restore_birthtime=not has_original)
             # Commit the journal only after the staged file is durable.
             with stage.open("rb") as f:
                 os.fsync(f.fileno())
-            if original.exists():
+            if has_original:
                 # Save ownership before unlinking the original. If interrupted
                 # before this journal write, the unrecorded stage is ambiguous:
                 # refuse to delete it, but leave the verified original intact.
@@ -1332,11 +1423,28 @@ def apply(args):
             if path_exists(stage):
                 if stage.is_symlink() or not stage.is_file():
                     raise ValueError(f"Staged photo is not a regular file: {stage}")
+                if i in written_before:
+                    check_resumed_stage(i, r, stage)
+                    # A copy put here as advised above has its own dates and mode.
+                    set_dates_and_mode(r, stage, restore_birthtime=True)
+                    with stage.open("rb") as f:
+                        os.fsync(f.fileno())
+                # Check last: reading the stage takes time.
                 if path_exists(target):
                     raise ValueError(f"Rename collision: {target}")
                 stage.rename(target)
-            elif target.is_symlink() or not target.exists():
+            elif target.is_symlink() or not target.is_file():
                 raise ValueError(f"Rename input missing: {stage}")
+            else:
+                if target.stat().st_nlink > 1:
+                    raise ValueError(
+                        f"Target photo has another hard link: {target}. Put a separate copy "
+                        "of it at this path and run apply again."
+                    )
+                verify_resumed_photo(i, r, target)
+                set_dates_and_mode(r, target, restore_birthtime=True)
+                with target.open("rb") as f:
+                    os.fsync(f.fileno())
             state["renamed"].append(i)
             save(state_path, state)
         state["phase"] = "complete"
@@ -1437,7 +1545,7 @@ def restore(args):
         seen_candidates = set()
         for key in ["stage", "original", "target"]:
             candidate = folder / r[key]
-            if not candidate.exists():
+            if candidate.is_symlink() or not candidate.exists():
                 continue
             identity = file_identity(candidate)
             if identity in seen_candidates:
